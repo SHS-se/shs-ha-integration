@@ -71,3 +71,10 @@ class HouseholdPorts:
     spawn: Callable[[Coroutine, str], Any]
     electrical_power_bounds: Callable[[dict[str, dict]], Awaitable[dict[str, float | None]]]
     electrical_device_draws: Callable[[dict[str, dict]], Awaitable[dict[str, dict]]]
+    # Each room's dated list of thermometers (room_thermometers). A host that
+    # keeps none gives every room its present thermometer for all time, as before.
+    room_thermometers: Callable[[], dict] = dict
+    # Told after each room catalogue upload whether this backend reads the
+    # lists. A host gives a backend that does not none of them, so that
+    # backend goes on reading every room exactly as it did before.
+    room_thermometer_support: Callable[[bool], None] = lambda supported: None

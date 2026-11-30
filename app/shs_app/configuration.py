@@ -1,5 +1,6 @@
 """The single app-owned settings writer and its acknowledged HA projection."""
 import asyncio
+import logging
 from copy import deepcopy
 from datetime import datetime,timezone
 from uuid import uuid4
@@ -9,11 +10,14 @@ from .records import RecordStore
 
 
 class Configuration:
-    def __init__(self, root, identity, install, *, project, on_applied=None):
+    def __init__(self, root, identity, install, *, project, on_applied=None, on_commit=None):
         self.record = RecordStore(root / 'configuration.json')
         self.identity, self.install = identity, install
         self.project = project
         self.on_applied = on_applied
+        # Told of every committed settings document before it is applied. It
+        # keeps records beside the settings and can never stop a save.
+        self.on_commit = on_commit
         self.lock = asyncio.Lock()
         self.data = None
 
@@ -117,6 +121,11 @@ class Configuration:
             updated = dict(self.data, revision=revision, options=committed, requests=requests)
             await self.record.async_save(updated)
             self.data = updated
+            if self.on_commit is not None:
+                try:
+                    await self.on_commit(deepcopy(committed), intent)
+                except Exception:
+                    logging.getLogger(__name__).exception('A record kept beside the settings could not be updated')
             await self._apply()
             return {'revision':revision}
 

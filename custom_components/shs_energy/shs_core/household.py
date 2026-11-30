@@ -167,7 +167,9 @@ from .heating_lineage import prepare_heating_counter_evidence, qualified_heating
 from .readings import daily_category_readings
 from .heating_history import (capture_heating_history, HeatingRoomBinding, HeatingHistoryCapture,
                               HeatingHistorySources, heating_history_sources, heating_history_window, heating_recent_window, accepted_heating_cursor, queue_probe_repair, next_probe_repair, probe_repair_windows)
-from .heating_lineage import validate_heating_lineage, heating_source_segments, heating_lineage_revision, matching_heating_assignments
+from .heating_lineage import validate_heating_lineage, heating_source_segments, heating_lineage_revision, matching_heating_assignments, with_room_thermometers
+from .room_thermometers import (present_key, wire as room_thermometer_wire, timeline as room_thermometer_timeline,
+    changed_from as room_thermometers_changed_from)
 from .thermal import (
     HOUSE_HISTORY_KEY,
     ROOM_TEMPERATURE_FLATLINE_HOURS,
@@ -1563,13 +1565,15 @@ class Household:
         heating_counters = {str(device['statistic_id']) for device in devices
             if device.get('category') == 'heating' and device.get('statistic_id')}
         try:
+            thermometers = self._room_thermometers()
             current = heating_history_sources(shared_devices(devices, options), mappings,
                 options.get("rooms", {}), self.ports.read_state,
                 outdoor_entity=options.get(OPT_OUTDOOR_TEMPERATURE_ENTITY),
-                pool_water_entity=options.get(OPT_POOL_WATER_TEMPERATURE_ENTITY))
+                pool_water_entity=options.get(OPT_POOL_WATER_TEMPERATURE_ENTITY), thermometers=thermometers)
             lineage = stored.get("heating_history_sources")
             if lineage is not None:
                 lineage = validate_heating_lineage(lineage)
+            lineage = with_room_thermometers(lineage, current, thermometers)
             segments = heating_source_segments(current, lineage, now, now + timedelta(microseconds=1))
             exact = {source.energy: source for source in heating_counter_sources(segments[0].sources).values()} if segments else {}
         except (ValueError, TypeError, KeyError) as error:
@@ -1654,6 +1658,14 @@ class Household:
             sorted(set(entity_ids)), with_attributes=with_attributes,
         )
 
+    def _room_thermometers(self) -> dict:
+        """Each room's dated thermometers. Unreadable lists are as if there were none: every room is read as it was before lists."""
+        try:
+            return self.ports.room_thermometers() or {}
+        except Exception as error:  # History and the catalogue must go on without them.
+            _LOGGER.warning("Room thermometer lists unavailable: %s", error)
+            return {}
+
     @property
     def room_observations_supported(self) -> bool:
         return bool(self.data and self.data.get("room_observations") is True and self.data.get("subscription_active"))
@@ -1664,15 +1676,23 @@ class Household:
             return
         options = self.resolved_options()
         rooms = {key: {"name": name, "source_key": None} for key, name in self.ports.area_names().items()}
+        thermometers = self._room_thermometers()
         sources = {}
         for key, bindings in options.get("rooms", {}).items():
             entity = bindings.get("temperature_entity_id")
             if key not in rooms or not entity:
                 continue
-            rooms[key]["source_key"] = sha256(entity.encode()).hexdigest()
+            rooms[key]["source_key"] = present_key(thermometers, key, entity)
             source = self.ports.read_state(entity)
             if source is not None and source.attributes.get("unit_of_measurement") == "°C":
                 sources[key] = entity
+        # The dated list travels with the room it describes. A room whose list
+        # does not end in its present setting sends none and is read as before.
+        for key, room in rooms.items():
+            entity = (options.get("rooms", {}).get(key) or {}).get("temperature_entity_id") or None
+            listed = room_thermometer_wire(thermometers, key, entity)
+            if listed is not None and (entity is None) == (room["source_key"] is None):
+                room["thermometers"] = listed
         end = quarter_start(self.ports.utcnow())
         basis = (end, rooms, sources)
         if self._room_observation_basis == basis:
@@ -1689,6 +1709,11 @@ class Household:
             reply = await self.client.upload_room_observations(rooms, slots)
             if not isinstance(reply.get("connections"), list):
                 raise ValueError("The website did not confirm room data storage")
+            try:
+                # Only a website that reads the rooms' dated thermometers says how many it left out.
+                self.ports.room_thermometer_support("thermometer_lists_ignored" in reply)
+            except Exception as error:
+                _LOGGER.warning("Room thermometer support could not be noted: %s", error)
             if reply.get("readings_ignored"):
                 raise ValueError("The website ignored some invalid room temperature readings")
         except (HouseholdReadError, ShsApiError, ValueError) as error:
@@ -1701,7 +1726,7 @@ class Household:
         self, *, bindings: list[HeatingRoomBinding], device_statistics: dict[str, str],
         room_air_probes: dict[str, str], outdoor_entity: str | None,
         start: datetime, end: datetime,
-        read_energy, probe_topology=None, peak_statistics=None,
+        read_energy, probe_topology=None, peak_statistics=None, probe_keys=None,
     ) -> HeatingHistoryCapture:
         """Native learning evidence, using the normal counter settlement owner."""
         return await capture_heating_history(
@@ -1709,20 +1734,27 @@ class Household:
             bindings=bindings, device_statistics=device_statistics,
             room_air_probes=room_air_probes, outdoor_entity=outdoor_entity,
             start=start, end=end, probe_topology=probe_topology, peak_statistics=peak_statistics,
+            probe_keys=probe_keys,
         )
 
     async def _heating_history_upload(self, options, devices, end, cursor, *, include_history=True, lineage=None, stored=None):
         """Capture native heating evidence without modifying legacy actuals."""
         from .configuration_schema import shared_devices
+        thermometers = self._room_thermometers()
         sources = heating_history_sources(
             shared_devices(devices, options), options.get(OPT_DEVICE_CONTROL_MAPPINGS, {}),
             options.get("rooms", {}), self.ports.read_state,
             outdoor_entity=options.get(OPT_OUTDOOR_TEMPERATURE_ENTITY),
-            pool_water_entity=options.get(OPT_POOL_WATER_TEMPERATURE_ENTITY))
+            pool_water_entity=options.get(OPT_POOL_WATER_TEMPERATURE_ENTITY), thermometers=thermometers)
         if not sources.bindings:
             return None, None, None
         lineage = validate_heating_lineage(lineage) if lineage is not None else None
         sources = replace(sources, lineage_revision=heating_lineage_revision(sources, lineage))
+        # Which thermometer served each room when. Kept with the cursor, so a
+        # later change can say from which time history differs.
+        dated = room_thermometer_timeline(thermometers, {room: sources.probe_key(room) for room in sources.room_air_probes})
+        history_known = lineage is not None
+        lineage = with_room_thermometers(lineage, sources, thermometers)
         if stored is None:
             stored = await self._store.async_load() or {}
         if stored.get("heating_power_peaks_supported") is not True:
@@ -1737,23 +1769,47 @@ class Household:
         previous = cursor.get("rooms", {}) if isinstance(cursor, dict) else {}
         pending = {"rooms": {}, "deferred_rooms": []}
         windows = {}
+        # From when the rooms' thermometers differ from those the cursor was
+        # written for: unset while no room says, None when from the beginning.
+        thermometers_differ = ...
         for binding in sources.bindings:
             room_sources = sources.for_room(binding)
             room_cursor = previous.get(binding.room_key)
+            # Only the rooms' thermometers changed since this cursor: nothing
+            # before the change differs, so the history already sent stands
+            # and sending resumes from the change. Anything else that differs
+            # sends the retained history again, as before.
+            if (isinstance(room_cursor, dict) and room_cursor.get("signature") != room_sources.signature
+                    and room_cursor.get("steady") == room_sources.steady_signature and "thermometers" in room_cursor):
+                differs = room_thermometers_changed_from(room_cursor["thermometers"], dated)
+                thermometers_differ = (differs if thermometers_differ is ... else
+                    None if differs is None or thermometers_differ is None else min(thermometers_differ, differs))
+                if differs is not None:
+                    resumed = dict(room_cursor, signature=room_sources.signature)
+                    try:
+                        accepted = datetime.fromisoformat(str(room_cursor.get("accepted_until"))).astimezone(timezone.utc)
+                        resumed["accepted_until"] = min(accepted, differs).isoformat()
+                    except (ValueError, TypeError, OverflowError):
+                        resumed = None
+                    if resumed is not None:
+                        room_cursor = resumed
             recent_start, recent_end = heating_recent_window(
                 room_sources, room_cursor, end, room_count=len(sources.bindings))
             windows.setdefault((recent_start, recent_end), []).append(binding)
             next_cursor = {"source_key": binding.source_key, "signature": room_sources.signature,
+                           "steady": room_sources.steady_signature, "thermometers": dated,
                            "accepted_until": recent_end.isoformat(),
                            "before": room_cursor["before"] if isinstance(room_cursor, dict)
                            and room_cursor.get("signature") == room_sources.signature
                            and isinstance(room_cursor.get("before"), str) else recent_start.isoformat()}
             window = heating_history_window(room_sources, room_cursor, end,
-                room_count=len(sources.bindings)) if include_history and lineage is not None else None
+                room_count=len(sources.bindings)) if include_history and history_known else None
             if window:
                 windows.setdefault(window, []).append(binding)
                 next_cursor["before"] = window[0].isoformat()
             pending["rooms"][binding.room_key] = next_cursor
+        if thermometers_differ is ...:
+            thermometers_differ = None
         rows, probe_rows = {}, {}
         old_evidence = cursor.get("probe_evidence", {}) if isinstance(cursor, dict) else {}
         evidence = dict(old_evidence)
@@ -1767,10 +1823,21 @@ class Household:
                 {row["observed_temperature_entity_id"] for row in matching_heating_assignments(sources, lineage)})
             signature = sha256(json.dumps(topology, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
             topology_available = True
+            parts = {entity: sha256(json.dumps(facts, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+                     for entity, facts in topology.items()}
             if previous and signature != evidence.get("topology_signature"):
-                queue_probe_repair(evidence, (end.replace(minute=0, second=0, microsecond=0)-timedelta(days=400)).isoformat(),
-                    end.replace(minute=0, second=0, microsecond=0).isoformat())
+                whole = end.replace(minute=0, second=0, microsecond=0)
+                repair_from = whole - timedelta(days=400)
+                known = evidence.get("topology_parts")
+                # A thermometer that joined or left a room at a known time, with
+                # every other sensor as it was, changes no evidence before then.
+                if (thermometers_differ is not None and isinstance(known, dict)
+                        and all(parts[entity] == known[entity] for entity in parts.keys() & known.keys())):
+                    repair_from = max(repair_from, min(whole, thermometers_differ.replace(minute=0, second=0, microsecond=0)))
+                if repair_from < whole:
+                    queue_probe_repair(evidence, repair_from.isoformat(), whole.isoformat())
             evidence["topology_signature"] = signature
+            evidence["topology_parts"] = parts
         except HouseholdReadError as error:
             _LOGGER.warning("Heating probe topology unavailable: %s", error)
         repair_window = None
@@ -1802,6 +1869,7 @@ class Household:
                 bindings=bindings, device_statistics={key: resolved.device_statistics[key]
                     for binding in bindings for key in binding.device_keys if key in resolved.device_statistics},
                 room_air_probes=resolved.room_air_probes, outdoor_entity=resolved.outdoor_entity,
+                probe_keys=resolved.probe_keys,
                 start=segment.start, end=segment.end, probe_topology=topology, read_energy=reader.changes,
                 peak_statistics={key: entity for key, entity in resolved.peak_statistics.items()
                                  if any(key in binding.device_keys for binding in bindings)})
@@ -1836,11 +1904,15 @@ class Household:
         stored = await self._store.async_read() or {}
         lineage = stored.get("heating_history_sources")
         from .configuration_schema import shared_devices
+        thermometers = self._room_thermometers()
         sources = (heating_history_sources(shared_devices(devices, options),
             options.get(OPT_DEVICE_CONTROL_MAPPINGS, {}), options.get("rooms", {}), self.ports.read_state,
             outdoor_entity=options.get(OPT_OUTDOOR_TEMPERATURE_ENTITY),
-            pool_water_entity=options.get(OPT_POOL_WATER_TEMPERATURE_ENTITY)) if devices else
-            HeatingHistorySources([], {}, probes, options.get(OPT_OUTDOOR_TEMPERATURE_ENTITY)))
+            pool_water_entity=options.get(OPT_POOL_WATER_TEMPERATURE_ENTITY), thermometers=thermometers) if devices else
+            HeatingHistorySources([], {}, probes, options.get(OPT_OUTDOOR_TEMPERATURE_ENTITY),
+                probe_keys={room: key for room, entity in probes.items()
+                    if (key := present_key(thermometers, room, entity)) != sha256(entity.encode()).hexdigest()}))
+        lineage = with_room_thermometers(lineage, sources, thermometers)
         result = {}
         for segment in heating_source_segments(sources, lineage, start, end):
             areas = {entity: room for room, entity in sorted(segment.sources.room_air_probes.items())}

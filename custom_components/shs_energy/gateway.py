@@ -163,6 +163,11 @@ class HomeAssistantSource:
                       timezone=h.config.time_zone, temperature_unit=h.config.units.temperature_unit),
             observed_entities=sorted(entities), entity_ids=[s.entity_id for s in h.states.async_all()], entity_names=entity_display_name_by_id(h),
             area_names=area_name_by_id(h), entity_areas=entity_area_id_by_id(h),
+            # Home Assistant's permanent ID of each temperature sensor, so a room's
+            # thermometer is followed through a rename of its entity.
+            entity_registry_ids={state.entity_id:identity for state in h.states.async_all()
+                if state.entity_id.startswith('sensor.') and (getattr(state, 'attributes', None) or {}).get('device_class') == 'temperature'
+                and (identity:=getattr(registry.async_get(state.entity_id), 'id', None))},
             platforms={entity:item.platform for entity in entities if (item:=registry.async_get(entity))}))
 
     def sources(self):

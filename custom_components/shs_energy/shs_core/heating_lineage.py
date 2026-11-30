@@ -69,8 +69,7 @@ def matching_heating_assignments(sources, lineage):
     bindings = {binding.room_key:binding for binding in sources.bindings}
     for row in (lineage or {}).get('assignments', []):
         room = row['room_key']
-        current = sources.room_air_probes.get(room)
-        if current is None or sha256(current.encode()).hexdigest() != row['target_source_key']:
+        if sources.probe_key(room) != row['target_source_key']:
             continue
         binding = bindings.get(room)
         if binding and {key:sources.device_statistics.get(key) for key in binding.device_keys} != row['target_device_statistics']:
@@ -79,11 +78,31 @@ def matching_heating_assignments(sources, lineage):
     return assignments
 
 
+def with_room_thermometers(lineage, sources, thermometers):
+    """The reviewed assignments with every earlier stretch of the rooms' own dated thermometers.
+
+    The app states a room's thermometers itself (room_thermometers), so their
+    stretches are replayed from its own list. A reviewed assignment, which
+    today is a change of meter, keeps the stretch it covers.
+    """
+    from .room_thermometers import assignments
+    bindings = {binding.room_key:binding for binding in sources.bindings}
+    targets = {room:(entity, sources.probe_key(room),
+        {key:sources.device_statistics.get(key) for key in bindings[room].device_keys} if room in bindings else {})
+        for room, entity in sources.room_air_probes.items()}
+    own = assignments(thermometers, targets)
+    if not own:
+        return lineage
+    return {'revision':lineage['revision'] if lineage else None,
+            'assignments':own + list((lineage or {}).get('assignments', []))}
+
+
 def heating_lineage_revision(sources, lineage):
     # A peer's changed meter can invalidate its reviewed probe assignment and
     # thus change the historical house median for every other room.
+    # The rooms' own thermometer stretches are identified by their timeline, not here.
     return sha256(json.dumps({'revision':lineage['revision'] if lineage else None,
-        'assignments':matching_heating_assignments(sources, lineage)},
+        'assignments':[row for row in matching_heating_assignments(sources, lineage) if not row.get('thermometer_only')]},
         sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 
@@ -99,9 +118,10 @@ def heating_source_segments(sources, lineage, start, end):
         active = {row['room_key']:row for row in assignments
                   if _stamp(row['valid_from']) <= begin and _stamp(row['valid_to']) >= finish}
         probes, meters = dict(sources.room_air_probes), dict(sources.device_statistics)
-        powers, epochs = dict(sources.device_power_statistics), {}
+        powers, epochs, keys = dict(sources.device_power_statistics), {}, dict(sources.probe_keys)
         for binding in sources.bindings:
-            history = [row for row in all_assignments if row['room_key'] == binding.room_key]
+            # A stretch that only changes the thermometer leaves the room's meters and their epochs alone.
+            history = [row for row in all_assignments if row['room_key'] == binding.room_key and not row.get('thermometer_only')]
             before = max((_stamp(row['valid_to']) for row in history if _stamp(row['valid_to']) <= begin), default=None)
             after = min((_stamp(row['valid_from']) for row in history if _stamp(row['valid_from']) >= finish), default=None)
             if before is not None or after is not None:
@@ -109,6 +129,9 @@ def heating_source_segments(sources, lineage, start, end):
                     epochs[key] = (before.isoformat() if before else None, after.isoformat() if after else None)
         for room, row in active.items():
             probes[room] = row['observed_temperature_entity_id']
+            keys[room] = row['observed_source_key']
+            if row.get('thermometer_only'):
+                continue
             meters.update(row['observed_device_statistics'])
             for key in row['observed_device_statistics']:
                 powers.pop(key, None)
@@ -116,10 +139,14 @@ def heating_source_segments(sources, lineage, start, end):
             powers.update(row.get('observed_device_power_statistics', {}))
         replaced = [replace(binding, source_key=active[binding.room_key]['observed_source_key'],
             temperature_entity_id=active[binding.room_key]['observed_temperature_entity_id'],
-            heater_limits_w=active[binding.room_key]['heater_energy_limits_w'])
+            **({} if active[binding.room_key].get('thermometer_only')
+               else {'heater_limits_w':active[binding.room_key]['heater_energy_limits_w']}))
             if binding.room_key in active else binding for binding in sources.bindings]
+        keys = {room:key for room, key in keys.items()
+                if room in probes and key != sha256(probes[room].encode()).hexdigest()}
         result.append(HeatingSourceSegment(begin, finish, replace(sources, bindings=replaced,
-            device_statistics=meters, room_air_probes=probes, device_power_statistics=powers, counter_epochs=epochs)))
+            device_statistics=meters, room_air_probes=probes, device_power_statistics=powers, counter_epochs=epochs,
+            probe_keys=keys)))
     return result
 
 
@@ -150,7 +177,8 @@ async def prepare_heating_counter_evidence(history, sources, lineage, ledger, no
     from datetime import timedelta
     from .counter_evidence import qualification, refresh_counter_evidence
     first = min([now - timedelta(days=400),
-        *(_stamp(row['valid_from']) for row in matching_heating_assignments(sources, lineage))])
+        *(_stamp(row['valid_from']) for row in matching_heating_assignments(sources, lineage)
+          if not row.get('thermometer_only'))])
     roster = heating_counter_roster(sources, lineage, first, now)
     await refresh_counter_evidence(history, ledger,
         [source for values in roster.values() for source in values.values()], now)

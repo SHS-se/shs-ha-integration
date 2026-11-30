@@ -545,6 +545,23 @@ class MetadataTests(unittest.IsolatedAsyncioTestCase):
             await self.tasks.pop()
             self.assertEqual(self.service.configuration_revision, revision+1)
 
+    async def test_each_temperature_sensors_permanent_id_reaches_the_app_and_follows_a_rename(self):
+        """Synthetic sensors. The app follows a room's thermometer through a rename by this ID."""
+        states = {'sensor.synthetic_air': {'device_class': 'temperature'}, 'sensor.synthetic_power': {'device_class': 'power'},
+                  'sensor.synthetic_unregistered': {'device_class': 'temperature'}}
+        identities = {'sensor.synthetic_air': 'registry-air', 'sensor.synthetic_power': 'registry-power'}
+        self.hass.states.async_all = lambda: [SimpleNamespace(entity_id=entity, attributes=attributes) for entity, attributes in states.items()]
+        registry = self.source.request.__globals__['er'].async_get(self.hass)
+        registry.async_get = lambda entity: SimpleNamespace(id=identities[entity], platform='synthetic') if entity in identities else None
+        self.hass.fire(REGISTRY_UPDATED, action='update', entity_id='sensor.synthetic_air')
+        await self.tasks.pop()
+        self.assertEqual(self.source.last_context['entity_registry_ids'], {'sensor.synthetic_air': 'registry-air'})
+        states['sensor.synthetic_bedroom_air'] = states.pop('sensor.synthetic_air')
+        identities['sensor.synthetic_bedroom_air'] = identities.pop('sensor.synthetic_air')
+        self.hass.fire(REGISTRY_UPDATED, action='update', entity_id='sensor.synthetic_bedroom_air', old_entity_id='sensor.synthetic_air')
+        await self.tasks.pop()
+        self.assertEqual(self.source.last_context['entity_registry_ids'], {'sensor.synthetic_bedroom_air': 'registry-air'})
+
     async def test_device_area_move_and_area_rename_reach_the_app_without_handover(self):
         self.hass.entity_areas = {'sensor.pool_heater_power': 'pool_pump_room'}
         self.hass.fire('device_registry_updated', action='update')

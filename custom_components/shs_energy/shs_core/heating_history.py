@@ -17,6 +17,7 @@ from typing import Any, Protocol
 
 from .thermal import configured_room_air_probes, house_temperature_quarters, quarter_means, thermal_zone_inputs, time_weighted_quarters
 from .probe_evidence import native_probe_bounds, probe_interval_facts
+from .room_thermometers import present_key
 from .household_ports import HouseholdReadError
 from .counter_reading import COUNTER_PROCESSING_REVISION
 
@@ -69,6 +70,10 @@ class HeatingHistorySources:
     # Heat pumps (heating devices set up as inverter loads) whose power peak is
     # captured beside their energy, so the website can learn start-up peaks.
     peak_device_keys: tuple[str, ...] = ()
+    # Rooms whose thermometer's readings carry another key than the digest of
+    # its entity name: see room_thermometers. Empty for every room whose
+    # thermometer has not changed since lists began, so identities are unmoved.
+    probe_keys: dict[str, str] = field(default_factory=dict)
 
     def for_room(self, binding: HeatingRoomBinding) -> HeatingHistorySources:
         return HeatingHistorySources([binding],
@@ -77,7 +82,12 @@ class HeatingHistorySources:
             {key: self.device_power_statistics[key] for key in binding.device_keys if key in self.device_power_statistics},
             {key: self.counter_epochs[key] for key in binding.device_keys if key in self.counter_epochs},
             {key: self.counter_qualification[key] for key in binding.device_keys if key in self.counter_qualification},
-            tuple(key for key in self.peak_device_keys if key in binding.device_keys))
+            tuple(key for key in self.peak_device_keys if key in binding.device_keys), self.probe_keys)
+
+    def probe_key(self, room: str) -> str | None:
+        """The key the room's thermometer readings carry in this stretch."""
+        entity = self.room_air_probes.get(room)
+        return self.probe_keys.get(room) or (sha256(entity.encode()).hexdigest() if entity else None)
 
     @property
     def peak_statistics(self) -> dict[str, str]:
@@ -92,11 +102,27 @@ class HeatingHistorySources:
         # its retained history again once, now with peaks.
         if not identity["peak_device_keys"]:
             del identity["peak_device_keys"]
+        if not identity["probe_keys"]:
+            del identity["probe_keys"]
+        return sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+    @property
+    def steady_signature(self) -> str:
+        """The identity with every thermometer left out.
+
+        When only this is unchanged, what differs is which thermometer served a
+        room when, and the rooms' dated lists say from which time that is.
+        """
+        identity = {"revision": 1, "counter_processing_revision": COUNTER_PROCESSING_REVISION, **asdict(self)}
+        for part in ("room_air_probes", "probe_keys"):
+            del identity[part]
+        identity["bindings"] = [{key: value for key, value in binding.items()
+            if key not in ("source_key", "temperature_entity_id")} for binding in identity["bindings"]]
         return sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 def heating_history_sources(devices, mappings, rooms, read_state, *, outdoor_entity=None,
-                            pool_water_entity=None) -> HeatingHistorySources:
+                            pool_water_entity=None, thermometers=None) -> HeatingHistorySources:
     """Resolve only configured room-air sources and verified heating controls.
 
     Plain switches in the user-configured heating category express a heat-only
@@ -137,7 +163,7 @@ def heating_history_sources(devices, mappings, rooms, read_state, *, outdoor_ent
             modes = getattr(state, "attributes", {}).get("hvac_modes") if state is not None else None
             return isinstance(modes, (list, tuple)) and "heat" in modes and set(modes) <= {"heat", "off"}
         bindings.append(HeatingRoomBinding(
-            room, sha256(temperature.encode()).hexdigest(), temperature,
+            room, present_key(thermometers, room, temperature), temperature,
             tuple(sorted(set(zone["device_keys"]))), bool(actuators) and all(map(heat_only, actuators)),
             actuators, tuple(entity for entity in actuators if heat_only(entity))))
     statistics = {key: statistics[key] for binding in bindings for key in binding.device_keys if key in statistics}
@@ -145,7 +171,9 @@ def heating_history_sources(devices, mappings, rooms, read_state, *, outdoor_ent
               and isinstance(mappings[key].get('power'), str) and mappings[key]['power']}
     heat_pumps = tuple(sorted(str(device["key"]) for device in heating
                               if device.get("load_type") == "inverter" and str(device["key"]) in powers))
-    return HeatingHistorySources(bindings, statistics, probes, outdoor_entity, device_power_statistics=powers,
+    probe_keys = {room: key for room, entity in probes.items()
+                  if (key := present_key(thermometers, room, entity)) != sha256(entity.encode()).hexdigest()}
+    return HeatingHistorySources(bindings, statistics, probes, outdoor_entity, probe_keys=probe_keys, device_power_statistics=powers,
                                  peak_device_keys=heat_pumps)
 
 
@@ -387,6 +415,7 @@ async def capture_heating_history(
     start: datetime, end: datetime,
     probe_topology: Mapping[str, Any] | None = None,
     peak_statistics: Mapping[str, str] | None = None,
+    probe_keys: Mapping[str, str] | None = None,
 ) -> HeatingHistoryCapture:
     """Capture a caller-bounded window without changing planning or raw actuals.
 
@@ -528,7 +557,7 @@ async def capture_heating_history(
     observations.sort(key=lambda row: (row["start"], row["room_key"]))
     buckets = sorted({(row["start"], row["duration_s"]) for row in observations})
     facts = [probe_interval_facts(datetime.fromisoformat(at), duration, room_air_probes,
-                topology, bounds[duration], temperatures[duration]) for at, duration in buckets]
+                topology, bounds[duration], temperatures[duration], keys=probe_keys) for at, duration in buckets]
     if probe_failures:
         counts["probe_evidence_read_failures"] = probe_failures
     if peak_failures:

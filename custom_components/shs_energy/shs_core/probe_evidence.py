@@ -67,7 +67,7 @@ def native_probe_bounds(rows, start, end, seconds):
     return result
 
 
-def probe_interval_facts(at, duration, probes, topology, bounds, means):
+def probe_interval_facts(at, duration, probes, topology, bounds, means, keys=None):
     def unchanged(entity):
         current = bounds.get(entity, {}).get(at)
         previous = bounds.get(entity, {}).get(at - timedelta(seconds=duration))
@@ -83,7 +83,8 @@ def probe_interval_facts(at, duration, probes, topology, bounds, means):
         companions = metadata.get('companions') or []
         changes = [unchanged(companion) for companion in companions]
         joint = None if own is None or not changes or any(value is None for value in changes) else own and all(changes)
-        facts.append({'source_key':sha256(entity.encode()).hexdigest(), 'area_key':room,
+        # A room's thermometer keeps the key its readings are sent under, whatever its entity is called now.
+        facts.append({'source_key':(keys or {}).get(room) or sha256(entity.encode()).hexdigest(), 'area_key':room,
             'mean':means.get(entity, {}).get(at), 'unchanged':own, 'joint_unchanged':joint,
             'cohort_key':metadata.get('cohort_key'), 'reported':None, 'unavailable':None})
     return {'start':at.isoformat(), 'duration_s':duration, 'probes':facts}

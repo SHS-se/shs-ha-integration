@@ -698,6 +698,9 @@ class HeatPumpSourceTests(unittest.TestCase):
             lambda _: SimpleNamespace(attributes={"hvac_modes": ["heat", "off"]}))
         identity = {"revision": 1, "counter_processing_revision": COUNTER_PROCESSING_REVISION, **asdict(value)}
         del identity["peak_device_keys"]
+        # Added with the rooms' dated thermometers and empty until one changes,
+        # so it is left out of the identity the same way.
+        self.assertEqual(identity.pop("probe_keys"), {})
         before = sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         self.assertEqual(value.signature, before)
 

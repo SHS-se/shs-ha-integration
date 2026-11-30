@@ -887,6 +887,9 @@ class ShsEnergyConfigPanel extends HTMLElement {
     else if (action === "save-room-probe") {
       void this._saveRoomProbe(button.dataset.roomKey);
     }
+    else if (action === "redate-room-thermometer" || action === "remove-room-thermometer") {
+      void this._changeRoomThermometer(action.replaceAll("-", "_"), button.dataset.roomKey, Number(button.dataset.index));
+    }
     else if (action === "open-doorway-form") {
       this._doorwayForm = { room: button.dataset.roomKey, connectedRoom: "" };
       this._render();
@@ -1718,7 +1721,8 @@ class ShsEnergyConfigPanel extends HTMLElement {
         ${room ? `<div class="workspace-panel"><h3>Temperature probe</h3>
           ${target ? `<p>${this._escape(probe || "No room temperature probe shown")}</p>
             <button type="button" class="text" data-action="edit-field" data-field-token="${this._escape(target.token)}">Edit room temperature probe</button>`
-            : this._renderStandaloneRoomProbe(room, probe)}</div>
+            : this._renderStandaloneRoomProbe(room, probe)}
+          ${this._renderRoomThermometers(room)}</div>
           ${this._renderRoomConnections(room, rooms)}
           <div class="workspace-panel"><h3>Devices</h3>
           ${devices.length ? devices.map(device => `<button type="button" class="text" data-action="edit-device" data-device-key="${this._escape(device.key)}">${this._escape(device.name)}</button>`).join("") : "<p>No SHS devices in this room.</p>"}</div>`
@@ -1742,6 +1746,58 @@ class ShsEnergyConfigPanel extends HTMLElement {
       ${error ? `<p id="room-probe-error" role="alert">${this._escape(error)}</p>` : ""}
       <button type="button" class="primary" data-action="save-room-probe" data-room-key="${this._escape(room)}"
         ${this._saving || current === (probe || "") ? "disabled" : ""}>Save probe</button>`;
+  }
+
+  _localInput(value) {
+    const at = value ? new Date(value) : null;
+    if (!at || Number.isNaN(at.getTime())) return "";
+    const pad = number => String(number).padStart(2, "0");
+    return `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())}T${pad(at.getHours())}:${pad(at.getMinutes())}`;
+  }
+
+  // Which thermometer served the room from when. The app keeps this so that a
+  // moved or replaced sensor does not rewrite the room's earlier readings.
+  _renderRoomThermometers(room) {
+    const record = this._data.room_thermometers?.[room];
+    if (!record?.entries?.length) return "";
+    const error = this._thermometerError?.room === room ? this._thermometerError.message : "";
+    const busy = this._saving ? "disabled" : "";
+    return `<div class="thermometer-history" data-room-thermometers="${this._escape(room)}">
+      ${record.moved_to ? `<p role="status" data-thermometer-moved>Home Assistant now has this room's thermometer in ${this._escape(record.moved_to)}. If the sensor was moved, choose this room's new thermometer. SHS keeps using this one until you do.</p>` : ""}
+      <h4>Thermometers in this room over time</h4>
+      <p>When a sensor is moved or replaced, change the room's probe as soon as you can, then set here the time it was put in this room. Readings before that time stay with the earlier thermometer. Remove an entry that was entered by mistake; the one before it then counts for that time.</p>
+      <ul>${record.entries.map((entry, index) => `<li>
+        <strong>${this._escape(entry.name)}${entry.present ? " (now)" : ""}</strong>
+        <label>In this room since
+          <input type="datetime-local" data-thermometer-since="${index}" value="${this._escape(this._localInput(entry.from))}"></label>
+        ${!entry.from ? "<span>From the beginning.</span>" : ""}
+        <button type="button" class="text" data-action="redate-room-thermometer" data-room-key="${this._escape(room)}" data-index="${index}" ${busy}>Save date</button>
+        ${entry.present ? "" : `<button type="button" class="text" data-action="remove-room-thermometer" data-room-key="${this._escape(room)}" data-index="${index}" ${busy}>Remove</button>`}
+      </li>`).join("")}</ul>
+      ${error ? `<p id="room-thermometer-error" role="alert">${this._escape(error)}</p>` : ""}
+    </div>`;
+  }
+
+  async _changeRoomThermometer(action, room, index) {
+    if (this._saving) return;
+    const input = this.shadowRoot.querySelector(`[data-room-thermometers="${CSS.escape(room)}"] [data-thermometer-since="${index}"]`);
+    const entered = input?.value ? new Date(input.value) : null;
+    if (action === "redate_room_thermometer" && entered && Number.isNaN(entered.getTime())) return;
+    this._saving = true;
+    this._pollRevision = (this._pollRevision || 0) + 1;
+    this._thermometerError = null;
+    this._render();
+    try {
+      const data = await this._request({action, config_entry: this._entryId, room_key: room, index,
+        ...(action === "redate_room_thermometer" ? {since: entered ? entered.toISOString() : null} : {})});
+      this._mergePanel(data);
+      this._acceptRefresh(data);
+    } catch (error) {
+      this._thermometerError = {room, message: error.field_errors?.room_thermometer?.[0] || this._errorMessage(error)};
+    } finally {
+      this._saving = false;
+      this._render();
+    }
   }
 
   async _saveRoomProbe(room) {

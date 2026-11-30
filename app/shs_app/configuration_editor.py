@@ -107,6 +107,7 @@ class ConfigurationEditor:
         result.update(self.engine.configuration.status())
         result['backends'] = self.engine.backends.public_status(self.engine.households)
         result['locale'] = {key:self.context['home'][key] for key in ('language','timezone')}
+        result['room_thermometers'] = self.engine.room_thermometers.described(self.context['entity_names'], self.context['area_names'])
         return result
 
     def prepare(self, existing, incoming):
@@ -159,6 +160,20 @@ class ConfigurationEditor:
             return await self._set_execution_mode(body)
         if operation == 'save_room_probe':
             return await self._save_room_probe(body)
+        if operation in ('redate_room_thermometer', 'remove_room_thermometer'):
+            # The room's dated thermometers are a record beside the settings; changing one alters no setting.
+            thermometers = self.engine.room_thermometers
+            try:
+                if type(body.get('index')) is not int or not isinstance(body.get('room_key'), str):
+                    raise ValueError('Choose a thermometer from the room\'s list')
+                if operation == 'redate_room_thermometer':
+                    await thermometers.redate(body['room_key'], body['index'], body.get('since') or None)
+                else:
+                    await thermometers.remove(body['room_key'], body['index'])
+            except (ValueError, TypeError) as error:
+                raise ConfigurationFieldErrors({'room_thermometer': [str(error)]}) from error
+            self.engine.wake_projection.set()
+            return await self.view()
         if operation == 'save_room_connections':
             await self.refresh_catalog()
             await self.engine.room_connections.save(body, self.context['area_names'])
@@ -207,7 +222,8 @@ class ConfigurationEditor:
             return {**existing, 'rooms': rooms}
 
         await self.engine.configuration.commit(body['expected_revision'], set_probe, body['request_id'],
-            intent={'room_key': room, 'temperature_entity_id': source})
+            intent={'room_key': room, 'temperature_entity_id': source,
+                    **({'since': body['since']} if isinstance(body.get('since'), str) and body['since'] else {})})
         self.engine.wake_projection.set()
         return await self.view()
 

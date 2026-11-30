@@ -41,6 +41,7 @@ from .projection import DisplayPlan
 from .sources import ObservationMirror, RemoteHistory
 from .upgrades import open_runtime_schema
 from .configuration import Configuration
+from .room_thermometers import RoomThermometers, room_probes
 from .backends import Backends, BackendChanged, BackendSetupError, URLS
 from shs_core.operating_modes import transfer_admissions
 from shs_core.api_contract import validate_server_contract
@@ -129,6 +130,7 @@ class AppEngine:
         self.started = False
         self.consume_lock = asyncio.Lock()
         self.configuration = None
+        self.room_thermometers = None
         self.editor = ConfigurationEditor(self)
         self.record_stores = []
         self.backends = None
@@ -215,11 +217,15 @@ class AppEngine:
                 return await self.gateway.call('source', {'operation':'configure', 'body':body}, cancel_commands=True)
             return await history.source('configure',body)
 
+        self.room_thermometers = RoomThermometers(RecordStore(self.root/'room_thermometers.json'),
+            registry_ids=lambda:(self.mirror.context or {}).get('entity_registry_ids', {}))
+        self.record_stores.append(self.room_thermometers.store)
         self.configuration = Configuration(self.root,self.identity,install_configuration,project=self.native_configuration,
-                                           on_applied=self.configuration_applied)
+                                           on_applied=self.configuration_applied,on_commit=self.room_thermometers.settings_saved)
         self.room_connections = RoomConnections(self)
         await self.configuration.load(dict(snapshot['configuration']['configuration_authority'],
             options=snapshot['configuration']['options']),lambda:history.source('credentials',{}))
+        await self.room_thermometers.load(self.configuration.options())
         self.backends = Backends(self.root, self.identity)
         await self.backends.load(self.configuration.credentials())
         self.environment = self.backends.controlling
@@ -241,6 +247,11 @@ class AppEngine:
         for environment, cloud_credentials in self.backends.data['credentials'].items():
             authority = environment == self.environment
             cloud_ports = ports if authority else replace(ports, admit=refuse_admission, repair=lambda *_args:None)
+            # Each backend is given the rooms' dated thermometers only once it has shown that it reads them.
+            cloud_ports = replace(cloud_ports,
+                room_thermometers=lambda environment=environment:self.room_thermometers.current_for(environment),
+                room_thermometer_support=lambda supported,environment=environment:
+                    self.room_thermometers.note_support(environment,supported,self.spawn))
             client = ShsApiClient(self.http,cloud_credentials[CONF_BASE_URL],cloud_credentials[CONF_DEVICE_TOKEN],
                 app_version=(self.paired_release or {}).get('app_version'))
             household = Household(cloud_ports,client,
@@ -495,8 +506,27 @@ class AppEngine:
         except ConfigurationPending:
             self.scheduler.request('configuration_update')
 
+    async def tend_room_thermometers(self):
+        """Follow renamed thermometers and note ones Home Assistant moved to another room. Never stops a projection."""
+        if self.room_thermometers is None or self.configuration is None:
+            return
+        try:
+            async def rewrite(names):
+                options = self.configuration.options()
+                rooms = {room: ({**bindings, 'temperature_entity_id': names[bindings['temperature_entity_id']]}
+                    if isinstance(bindings, dict) and bindings.get('temperature_entity_id') in names else bindings)
+                    for room, bindings in (options.get('rooms') or {}).items()}
+                if rooms != options.get('rooms'):
+                    await self.configuration.commit(self.configuration.revision, {**options, 'rooms': rooms}, uuid4().hex)
+            await self.room_thermometers.follow_renames(rewrite)
+            await self.room_thermometers.note_areas(room_probes(self.configuration.options()),
+                (self.mirror.context or {}).get('entity_areas', {}))
+        except Exception as error:
+            logging.getLogger(__name__).warning('Room thermometers could not be tended: %s', error)
+
     @profiled('projection')
     async def project(self):
+        await self.tend_room_thermometers()
         try:
             h = self.household
             self.cached = dict(devices=await h.async_cached_device_configuration(),home=await h.async_cached_home_configuration(),
