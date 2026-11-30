@@ -18,6 +18,7 @@ from typing import Any, Protocol
 from .thermal import configured_room_air_probes, house_temperature_quarters, quarter_means, thermal_zone_inputs, time_weighted_quarters
 from .probe_evidence import native_probe_bounds, probe_interval_facts
 from .room_thermometers import present_key
+from .room_thermometer_group import Member, resolve as resolve_room_group
 from .household_ports import HouseholdReadError
 from .counter_reading import COUNTER_PROCESSING_REVISION
 
@@ -55,6 +56,9 @@ class HeatingHistoryCapture:
     observations: list[dict[str, Any]]
     diagnostics: dict[str, int]
     probe_observations: list[dict[str, Any]] = field(default_factory=list)
+    # Per room that has further thermometers: what its latest interval was
+    # formed from and what is known of each source (room_thermometer_group).
+    room_groups: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -74,6 +78,9 @@ class HeatingHistorySources:
     # its entity name: see room_thermometers. Empty for every room whose
     # thermometer has not changed since lists began, so identities are unmoved.
     probe_keys: dict[str, str] = field(default_factory=dict)
+    # Each room's further thermometers and the times they count for
+    # (room_thermometers.further_timeline). Empty for a home that has none.
+    room_groups: dict[str, list] = field(default_factory=dict)
 
     def for_room(self, binding: HeatingRoomBinding) -> HeatingHistorySources:
         return HeatingHistorySources([binding],
@@ -82,7 +89,8 @@ class HeatingHistorySources:
             {key: self.device_power_statistics[key] for key in binding.device_keys if key in self.device_power_statistics},
             {key: self.counter_epochs[key] for key in binding.device_keys if key in self.counter_epochs},
             {key: self.counter_qualification[key] for key in binding.device_keys if key in self.counter_qualification},
-            tuple(key for key in self.peak_device_keys if key in binding.device_keys), self.probe_keys)
+            tuple(key for key in self.peak_device_keys if key in binding.device_keys), self.probe_keys,
+            self.room_groups)
 
     def probe_key(self, room: str) -> str | None:
         """The key the room's thermometer readings carry in this stretch."""
@@ -104,17 +112,19 @@ class HeatingHistorySources:
             del identity["peak_device_keys"]
         if not identity["probe_keys"]:
             del identity["probe_keys"]
+        if not identity["room_groups"]:
+            del identity["room_groups"]
         return sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
     @property
     def steady_signature(self) -> str:
         """The identity with every thermometer left out.
 
-        When only this is unchanged, what differs is which thermometer served a
+        When only this is unchanged, what differs is which thermometers served a
         room when, and the rooms' dated lists say from which time that is.
         """
         identity = {"revision": 1, "counter_processing_revision": COUNTER_PROCESSING_REVISION, **asdict(self)}
-        for part in ("room_air_probes", "probe_keys"):
+        for part in ("room_air_probes", "probe_keys", "room_groups"):
             del identity[part]
         identity["bindings"] = [{key: value for key, value in binding.items()
             if key not in ("source_key", "temperature_entity_id")} for binding in identity["bindings"]]
@@ -122,7 +132,7 @@ class HeatingHistorySources:
 
 
 def heating_history_sources(devices, mappings, rooms, read_state, *, outdoor_entity=None,
-                            pool_water_entity=None, thermometers=None) -> HeatingHistorySources:
+                            pool_water_entity=None, thermometers=None, room_groups=None) -> HeatingHistorySources:
     """Resolve only configured room-air sources and verified heating controls.
 
     Plain switches in the user-configured heating category express a heat-only
@@ -174,7 +184,8 @@ def heating_history_sources(devices, mappings, rooms, read_state, *, outdoor_ent
     probe_keys = {room: key for room, entity in probes.items()
                   if (key := present_key(thermometers, room, entity)) != sha256(entity.encode()).hexdigest()}
     return HeatingHistorySources(bindings, statistics, probes, outdoor_entity, probe_keys=probe_keys, device_power_statistics=powers,
-                                 peak_device_keys=heat_pumps)
+                                 peak_device_keys=heat_pumps,
+                                 room_groups={room: rows for room, rows in (room_groups or {}).items() if room in probes and rows})
 
 
 def heating_recent_window(sources: HeatingHistorySources, cursor, end: datetime, *, room_count=None):
@@ -408,6 +419,37 @@ def _mode(binding: HeatingRoomBinding, starts: Sequence[datetime], cooling):
     return False if all(value is not None for value in observed) else None
 
 
+GROUP_LEARNING_DAYS = (7, 60)
+
+
+def _native_hours(rows, start: datetime, end: datetime):
+    """Hourly (mean, low, high) rows, for what a room's group learns from."""
+    values = {}
+    for row in rows:
+        at, mean = _time(row.get("start")), _number(row.get("mean"))
+        if at is None or mean is None or not -50 <= mean <= 80 or not start <= at < end or at.timestamp() % 3600:
+            continue
+        low, high = _number(row.get("min")), _number(row.get("max"))
+        values[at] = (mean, low, high) if low is not None and high is not None and low <= high else (mean, None, None)
+    return values
+
+
+def _group_status(reference, members, resolution, learned, steps, at):
+    """What the room's settings show for each source of its group."""
+    notes = dict(resolution.notes)
+    sources = {}
+    for entity in dict.fromkeys([reference, *(member.entity_id for member in members if member.counts(at))]):
+        known = learned.get(entity)
+        if entity in resolution.used:
+            # A source that forms the value without the room's own sensor is standing in for it.
+            state = "measuring" if reference in resolution.used or entity == reference else "standing_in"
+        else:
+            state = notes.get(entity, "ready")
+        sources[entity] = {"state": state, "step_c": (steps or {}).get(entity),
+            **({"offset_c": known.offset_c, "spread_c": known.spread_c, "hours": known.hours} if known else {})}
+    return {"at": at.isoformat(), "value": resolution.value, "reason": resolution.reason, "sources": sources}
+
+
 async def capture_heating_history(
     *, history: RecorderHistory, read_energy: EnergyReader,
     bindings: Sequence[HeatingRoomBinding], device_statistics: Mapping[str, str],
@@ -416,6 +458,9 @@ async def capture_heating_history(
     probe_topology: Mapping[str, Any] | None = None,
     peak_statistics: Mapping[str, str] | None = None,
     probe_keys: Mapping[str, str] | None = None,
+    room_groups: Mapping[str, Sequence[Member]] | None = None,
+    group_steps: Mapping[str, float] | None = None,
+    reference_since: Mapping[str, datetime | None] | None = None,
 ) -> HeatingHistoryCapture:
     """Capture a caller-bounded window without changing planning or raw actuals.
 
@@ -427,6 +472,13 @@ async def capture_heating_history(
     is available. Every selected row states its actual interval and meter IDs.
     A heat pump in ``peak_statistics`` also states its highest power reading
     for each interval whose Recorder maxima cover all of it.
+
+    A room in ``room_groups`` has further thermometers. Its temperature is then
+    resolved from all of them (room_thermometer_group) and carried under the
+    room's own sensor everywhere this capture uses it: the room's own row, the
+    house temperature and the home's thermometer readings. The wire is
+    unchanged. When the group's earlier hours cannot be read, the room is
+    captured from its own sensor alone, as a room without a group is.
     """
     for binding in bindings:
         if not isinstance(binding.heater_limits_w, Mapping) or any(
@@ -440,6 +492,12 @@ async def capture_heating_history(
     probes = {binding.temperature_entity_id for binding in bindings} | set(room_air_probes.values())
     if outdoor_entity:
         probes.add(outdoor_entity)
+    groups = {room: [member for member in members if member.entity_id != room_air_probes[room]]
+              for room, members in (room_groups or {}).items() if room in room_air_probes}
+    groups = {room: members for room, members in groups.items()
+              if any(member.counts(start) or member.counts(end - timedelta(seconds=1)) for member in members)}
+    group_entities = {member.entity_id for members in groups.values() for member in members}
+    probes |= group_entities
     meters = sorted({device_statistics[key] for binding in bindings for key in binding.device_keys
                      if key in device_statistics})
     temperatures, energies, houses, invalidated, bounds, peaks = {}, {}, {}, {}, {}, {}
@@ -480,9 +538,52 @@ async def capture_heating_history(
                                           if duration == 900 else at.astimezone(timezone.utc)
                                           for at in times if start <= at < end}
                                  for entity, times in getattr(cleaned, "invalidated", {}).items()}
-        # Reuse the production area-median definition, with explicitly selected
-        # room air sensors. A duplicated probe has one physical vote.
-        area_by_entity = {entity: room for room, entity in sorted(room_air_probes.items())}
+
+    # A room with further thermometers: one temperature from all of them,
+    # carried from here on under the room's own sensor.
+    formed, group_status, group_failures, unread = {900: {}, 3600: {}}, {}, 0, 0
+    if groups:
+        day = start.replace(hour=0, minute=0, second=0, microsecond=0)
+        entities = group_entities | {room_air_probes[room] for room in groups}
+        for days in GROUP_LEARNING_DAYS:
+            first = day - timedelta(days=days)
+            try:
+                rows = await history.statistics(first, start, entities, "hour", {"temperature": "°C"}, {"mean", "min", "max"})
+            except HouseholdReadError:
+                group_failures += 1
+                groups = {}
+                break
+            earlier = {entity: _native_hours(values, first, start) for entity, values in rows.items()}
+            resolved, wanting = {}, False
+            for room, members in groups.items():
+                reference, since = room_air_probes[room], (reference_since or {}).get(room)
+                for duration in (900, 3600):
+                    window = {entity: {at: (mean, *(bounds[duration].get(entity, {}).get(at) or (None, None, None))[1:])
+                                       for at, mean in temperatures[duration].get(entity, {}).items()}
+                              for entity in [reference, *(member.entity_id for member in members)]}
+                    resolved[room, duration] = resolve_room_group(reference, members, earlier, window,
+                        steps=group_steps, reference_since=since)
+                # An offset is kept from the last time both sources were healthy.
+                # When the last week does not hold a day of that, look further back.
+                learned = resolved[room, 3600][1] or resolved[room, 900][1]
+                wanting = wanting or any(member.entity_id not in learned and member.counts(end - timedelta(seconds=1))
+                    and member.since is not None and member.since < first and (since is None or since < first)
+                    for member in members)
+            if not wanting:
+                break
+        for (room, duration), (resolutions, learned) in (resolved.items() if groups else ()):
+            reference = room_air_probes[room]
+            temperatures[duration] = {**temperatures[duration],
+                reference: {at: resolution.value for at, resolution in resolutions.items() if resolution.value is not None}}
+            formed[duration][room] = {at: resolution.used for at, resolution in resolutions.items()}
+            unread += sum(1 for resolution in resolutions.values() if resolution.value is None)
+            if resolutions and (duration == 900 or room not in group_status):
+                latest = max(resolutions)
+                group_status[room] = _group_status(reference, groups[room], resolutions[latest], learned, group_steps, latest)
+    # Reuse the production area-median definition, with explicitly selected
+    # room air sensors. A duplicated probe has one physical vote.
+    area_by_entity = {entity: room for room, entity in sorted(room_air_probes.items())}
+    for duration in (900, 3600):
         houses[duration] = house_temperature_quarters(temperatures[duration], area_by_entity)
 
     actuators = sorted({entity for binding in bindings if not binding.heating_only
@@ -557,9 +658,14 @@ async def capture_heating_history(
     observations.sort(key=lambda row: (row["start"], row["room_key"]))
     buckets = sorted({(row["start"], row["duration_s"]) for row in observations})
     facts = [probe_interval_facts(datetime.fromisoformat(at), duration, room_air_probes,
-                topology, bounds[duration], temperatures[duration], keys=probe_keys) for at, duration in buckets]
+                topology, bounds[duration], temperatures[duration], keys=probe_keys, formed=formed[duration])
+             for at, duration in buckets]
     if probe_failures:
         counts["probe_evidence_read_failures"] = probe_failures
     if peak_failures:
         counts["peak_read_failures"] = peak_failures
-    return HeatingHistoryCapture(observations, dict(counts), facts)
+    if group_failures:
+        counts["thermometer_group_read_failures"] = group_failures
+    if unread:
+        counts["thermometer_group_intervals_without_reading"] = unread
+    return HeatingHistoryCapture(observations, dict(counts), facts, group_status)

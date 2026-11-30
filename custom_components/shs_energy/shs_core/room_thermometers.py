@@ -296,3 +296,146 @@ def changed_from(before, after):
     except (TypeError, ValueError):
         return None
     return earliest
+
+
+# A room's further thermometers: sources beside its own sensor (room_thermometer_group).
+# ``{room: [{"entity_id", "registry_id", "from", "until"}]}``. ``from`` is the time
+# the source counts from, always set: a sensor added to a room may have been
+# somewhere else before. ``until`` is set when it is taken out; what it read
+# while it was in the room still counts for that time.
+
+def _further_sound(entries) -> bool:
+    if not isinstance(entries, list):
+        return False
+    for entry in entries:
+        if not isinstance(entry, dict) or not isinstance(entry.get("entity_id"), str) or not entry["entity_id"]:
+            return False
+        try:
+            since, until = _time(entry.get("from")), _time(entry.get("until"))
+        except (TypeError, ValueError):
+            return False
+        if since is None or (until is not None and until <= since):
+            return False
+    return True
+
+
+def further_normalised(more) -> dict:
+    return {room: deepcopy(entries) for room, entries in (more or {}).items()
+            if isinstance(room, str) and entries and _further_sound(entries)}
+
+
+def _further_same(entry, entity, registry_ids) -> bool:
+    registry = (registry_ids or {}).get(entity)
+    if registry and entry.get("registry_id"):
+        return registry == entry["registry_id"]
+    return entry.get("entity_id") == entity
+
+
+def further_added(more, room, entity, *, now, since=None, registry_ids=None) -> dict:
+    """Add a source to a room, counting from ``since`` when given and not later than now, else from now."""
+    result = further_normalised(more)
+    entries = result.setdefault(room, [])
+    if any(entry.get("until") is None and _further_same(entry, entity, registry_ids) for entry in entries):
+        raise ValueError("That thermometer is already one of this room's")
+    at = _time(since)
+    at = now if at is None or at > now else at
+    # A source cannot count twice for the same time.
+    for entry in entries:
+        ended = _time(entry.get("until"))
+        if _further_same(entry, entity, registry_ids) and ended is not None and ended > at:
+            at = ended
+    entries.append({"entity_id": entity, "registry_id": (registry_ids or {}).get(entity),
+                    "from": at.astimezone(timezone.utc).isoformat(), "until": None})
+    return result
+
+
+def _further_present(entries, index):
+    present = [position for position, entry in enumerate(entries) if entry.get("until") is None]
+    if not 0 <= index < len(present):
+        raise ValueError("That thermometer is no longer one of this room's")
+    return present[index]
+
+
+def further_removed(more, room, index, *, now) -> dict:
+    """Take the room's ``index``-th present source out from now. One that never counted leaves no trace."""
+    result = further_normalised(more)
+    entries = result.get(room) or []
+    position = _further_present(entries, index)
+    if _time(entries[position]["from"]) >= now:
+        entries.pop(position)
+    else:
+        entries[position]["until"] = now.astimezone(timezone.utc).isoformat()
+    if not entries:
+        result.pop(room, None)
+    return result
+
+
+def further_redated(more, room, index, since, *, now) -> dict:
+    """Give the room's ``index``-th present source another start, not later than now."""
+    result = further_normalised(more)
+    entries = result.get(room) or []
+    position = _further_present(entries, index)
+    at = _time(since)
+    if at is None or at > now:
+        raise ValueError("Give the time the thermometer was put in this room")
+    entry = entries[position]
+    for other in entries:
+        ended = _time(other.get("until"))
+        if other is not entry and ended is not None and ended > at and (
+                other.get("entity_id") == entry["entity_id"]
+                or (other.get("registry_id") and other.get("registry_id") == entry.get("registry_id"))):
+            raise ValueError("The thermometer was already one of this room's until after that time")
+    entry["from"] = at.isoformat()
+    return result
+
+
+def further_renamed(more, entities_by_registry, registry_ids=None) -> dict:
+    """Follow Home Assistant's renames, and give entries made before registry IDs were known theirs."""
+    result = further_normalised(more)
+    for entries in result.values():
+        for entry in entries:
+            if not entry.get("registry_id"):
+                entry["registry_id"] = (registry_ids or {}).get(entry["entity_id"])
+            name = (entities_by_registry or {}).get(entry.get("registry_id")) if entry.get("registry_id") else None
+            if name:
+                entry["entity_id"] = name
+    return result
+
+
+def further_present(more, room) -> list[dict]:
+    return [entry for entry in further_normalised(more).get(room, []) if entry.get("until") is None]
+
+
+def further_timeline(more) -> dict:
+    """Per room, which further sources count from when to when: ``[[from, until, identity], ...]``."""
+    return {room: sorted(([entry["from"], entry.get("until"), entry.get("registry_id") or entry["entity_id"]]
+                          for entry in entries), key=lambda row: (row[0], row[2]))
+            for room, entries in sorted(further_normalised(more).items())}
+
+
+def further_changed_from(before, after):
+    """The earliest reading time at which two timelines make another set of sources count.
+
+    ``None`` when they cannot be compared and ``datetime.max`` (UTC) when they
+    do not differ. A source taken out now changes nothing before now; one
+    added, removed outright or given another start changes its room from the
+    earlier of the times involved.
+    """
+    never = datetime.max.replace(tzinfo=timezone.utc)
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        return None
+    earliest = never
+    try:
+        for room in set(before) | set(after):
+            old = {(since, identity): until for since, until, identity in before.get(room, [])}
+            new = {(since, identity): until for since, until, identity in after.get(room, [])}
+            for key in set(old) | set(new):
+                if key in old and key in new:
+                    if old[key] != new[key]:
+                        ends = [_time(value) for value in (old[key], new[key]) if value is not None]
+                        earliest = min(earliest, *ends)
+                else:
+                    earliest = min(earliest, _time(key[0]))
+    except (TypeError, ValueError):
+        return None
+    return earliest

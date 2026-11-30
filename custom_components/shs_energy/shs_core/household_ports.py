@@ -78,3 +78,6 @@ class HouseholdPorts:
     # lists. A host gives a backend that does not none of them, so that
     # backend goes on reading every room exactly as it did before.
     room_thermometer_support: Callable[[bool], None] = lambda supported: None
+    # Each room's further thermometers (room_thermometers, "further"). A host
+    # that keeps none reads every room from its own sensor alone, as before.
+    room_thermometer_groups: Callable[[], dict] = dict

@@ -251,7 +251,9 @@ class AppEngine:
             cloud_ports = replace(cloud_ports,
                 room_thermometers=lambda environment=environment:self.room_thermometers.current_for(environment),
                 room_thermometer_support=lambda supported,environment=environment:
-                    self.room_thermometers.note_support(environment,supported,self.spawn))
+                    self.room_thermometers.note_support(environment,supported,self.spawn),
+                # The wire does not change for a room's further thermometers, so every backend is given them.
+                room_thermometer_groups=self.room_thermometers.further)
             client = ShsApiClient(self.http,cloud_credentials[CONF_BASE_URL],cloud_credentials[CONF_DEVICE_TOKEN],
                 app_version=(self.paired_release or {}).get('app_version'))
             household = Household(cloud_ports,client,

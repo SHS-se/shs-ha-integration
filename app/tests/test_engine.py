@@ -332,6 +332,66 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(engine.configuration.options(), expected)
         self.assertFalse(self.native_calls, 'Changing an observation never commands a heater')
 
+    async def test_a_rooms_further_thermometers_are_added_and_removed_beside_the_settings(self):
+        from aiohttp.test_utils import TestClient, TestServer
+        from shs_app.server import create_app
+        from unittest.mock import AsyncMock
+
+        engine = self.engine()
+        await engine.load()
+        await engine.activate()
+        engine.gateway.connected['contract'] = {'companion_version': 'companion'}
+        dashboard = self.dashboard(engine)
+        room, air, alarm, elsewhere = 'synthetic_room', 'sensor.synthetic_air', 'sensor.synthetic_alarm_air', 'sensor.synthetic_other_air'
+        self.context['area_names'][room] = 'Synthetic room'
+        for entity, area in ((air, room), (alarm, room), (elsewhere, 'another_room')):
+            self.context['entity_areas'][entity] = area
+            self.context['entity_names'][entity] = entity
+            self.context['entity_ids'].append(entity)
+        request = self.service.source.request
+
+        async def catalog(operation, body):
+            if operation == 'catalog':
+                return dict(context=self.context, states={entity: {
+                    'entity_id': entity, 'state': '21', 'last_updated': datetime.now(timezone.utc).isoformat(),
+                    'attributes': {'unit_of_measurement': '°C', 'device_class': 'temperature', 'state_class': 'measurement'},
+                } for entity in (air, alarm, elsewhere)}, preferences={}, meter_areas={})
+            return await request(operation, body)
+
+        self.service.source.request = catalog
+        await engine.configuration.commit(engine.configuration.revision,
+            {**engine.configuration.options(), 'rooms': {room: {'temperature_entity_id': air}}}, 'synthetic-room-setup')
+        before, revision = deepcopy(engine.configuration.options()), engine.configuration.revision
+        with patch.object(engine, 'cloud_job', AsyncMock()):
+            async with TestClient(TestServer(create_app(dashboard, self.root, trusted_peer='127.0.0.1'))) as client:
+                async def post(operation, **body):
+                    response = await client.post(f'/api/configuration/{operation}', json={'room_key': room, **body})
+                    return response.status, await response.json()
+                # Only another temperature sensor Home Assistant has in this room can be added.
+                for refused in (elsewhere, air, 'sensor.synthetic_unknown'):
+                    status, reply = await post('add_room_group_thermometer', entity_id=refused)
+                    self.assertEqual(status, 409, reply)
+                    self.assertIn('room_group_thermometer', reply['field_errors'])
+                status, reply = await post('add_room_group_thermometer', entity_id=alarm)
+                self.assertEqual(status, 200, reply)
+                shown = reply['room_thermometers'][room]['more']
+                self.assertEqual([member['entity_id'] for member in shown], [alarm])
+                self.assertEqual(engine.room_thermometers.further()[room][0]['until'], None)
+                # Each household is handed the room's further thermometers.
+                self.assertEqual(engine.household.ports.room_thermometer_groups()[room][0]['entity_id'], alarm)
+                since = '2026-01-05T10:00:00+00:00'
+                status, reply = await post('redate_room_group_thermometer', index=0, since=since)
+                self.assertEqual(status, 200, reply)
+                self.assertEqual(reply['room_thermometers'][room]['more'][0]['from'], since)
+                status, reply = await post('remove_room_group_thermometer', index=0)
+                self.assertEqual(status, 200, reply)
+                self.assertNotIn('more', reply['room_thermometers'][room])
+                status, reply = await post('remove_room_group_thermometer', index=0)
+                self.assertEqual(status, 409, reply)
+        self.assertEqual(engine.configuration.options(), before, 'no setting changes')
+        self.assertEqual(engine.configuration.revision, revision)
+        self.assertFalse(self.native_calls, 'Changing an observation never commands a heater')
+
     async def test_category_save_updates_inventory_and_fields_for_a_renamed_meter(self):
         from aiohttp.test_utils import TestClient, TestServer
         from shs_app.server import create_app

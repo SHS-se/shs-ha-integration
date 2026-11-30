@@ -107,7 +107,9 @@ class ConfigurationEditor:
         result.update(self.engine.configuration.status())
         result['backends'] = self.engine.backends.public_status(self.engine.households)
         result['locale'] = {key:self.context['home'][key] for key in ('language','timezone')}
-        result['room_thermometers'] = self.engine.room_thermometers.described(self.context['entity_names'], self.context['area_names'])
+        household = getattr(self.engine, 'household', None)
+        result['room_thermometers'] = self.engine.room_thermometers.described(self.context['entity_names'], self.context['area_names'],
+            getattr(household, 'room_thermometer_group_status', None))
         return result
 
     def prepare(self, existing, incoming):
@@ -172,6 +174,39 @@ class ConfigurationEditor:
                     await thermometers.remove(body['room_key'], body['index'])
             except (ValueError, TypeError) as error:
                 raise ConfigurationFieldErrors({'room_thermometer': [str(error)]}) from error
+            self.engine.wake_projection.set()
+            return await self.view()
+        if operation in ('add_room_group_thermometer', 'remove_room_group_thermometer', 'redate_room_group_thermometer'):
+            # A room's further thermometers are a record beside the settings too.
+            await self.refresh_catalog()
+            thermometers = self.engine.room_thermometers
+            try:
+                room = body.get('room_key')
+                if not isinstance(room, str) or room not in self.context['area_names']:
+                    raise ValueError('This room is no longer in Home Assistant.')
+                since = body.get('since') if isinstance(body.get('since'), str) and body['since'] else None
+                if operation == 'add_room_group_thermometer':
+                    source = body.get('entity_id')
+                    state = self.catalog.states.get(source) if isinstance(source, str) else None
+                    if (not state or not source.startswith('sensor.') or self.context['entity_areas'].get(source) != room
+                            or state.attributes.get('unit_of_measurement') != '°C'
+                            or state.attributes.get('device_class') != 'temperature'
+                            or state.attributes.get('state_class') != 'measurement'):
+                        raise ValueError('Choose a Celsius temperature sensor in this room with recorder statistics.')
+                    own = (self.engine.configuration.options().get('rooms') or {}).get(room) or {}
+                    if not own.get('temperature_entity_id'):
+                        raise ValueError('Choose the room\'s temperature probe first.')
+                    if own['temperature_entity_id'] == source:
+                        raise ValueError('That sensor is already the room\'s temperature probe.')
+                    await thermometers.add_further(room, source, since)
+                elif type(body.get('index')) is not int:
+                    raise ValueError('Choose a thermometer from the room\'s list')
+                elif operation == 'remove_room_group_thermometer':
+                    await thermometers.remove_further(room, body['index'])
+                else:
+                    await thermometers.redate_further(room, body['index'], since)
+            except (ValueError, TypeError) as error:
+                raise ConfigurationFieldErrors({'room_group_thermometer': [str(error)]}) from error
             self.engine.wake_projection.set()
             return await self.view()
         if operation == 'save_room_connections':
