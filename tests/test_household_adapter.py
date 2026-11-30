@@ -15,6 +15,7 @@ from shs_core.durable_record import DurableRecord
 from shs_core.household import Household
 from shs_core.household_ports import ConfigurationChanged, HomeFacts, HouseholdPorts, HouseholdReadError, HouseholdRefreshError
 from shs_core.const import DOMAIN, STORAGE_VERSION, STORAGE_KEY_TEMPLATE
+from shs_core.probe_evidence import probe_source_topology
 
 
 class UpdateFailed(Exception): pass
@@ -31,6 +32,14 @@ class Base:
     async def async_request_refresh(self):
         self.data = await self._async_update_data()
         self.async_update_listeners()
+
+
+class DeviceRegistry:
+    """Home Assistant 2027.9 drops mapping access to `devices`; only lookups remain."""
+    def __init__(self, devices): self._devices = devices
+    @property
+    def devices(self): raise AssertionError('device_registry.devices mapping access is deprecated')
+    def async_get(self, device_id): return self._devices.get(device_id)
 
 
 class AdapterTests(unittest.IsolatedAsyncioTestCase):
@@ -57,7 +66,11 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
             refresh_in_progress=lambda *a: False, entity_display_name_by_id=lambda *a: {},
             area_name_by_id=lambda *a: {}, entity_area_id_by_id=lambda *a: {},
             async_energy_dashboard_inventory=AsyncMock(return_value=[]),
+            entity_registry=SimpleNamespace(async_get=lambda hass: self.entity_registry),
+            device_registry=SimpleNamespace(async_get=lambda hass: self.device_registry),
         )
+        self.entity_registry = SimpleNamespace(entities={})
+        self.device_registry = DeviceRegistry({})
         exec(compile(tree, str(path), 'exec'), ns)
         self.source = ns['RecorderSource'](self.hass)
 
@@ -72,6 +85,15 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         self.history.side_effect = HomeAssistantError('recorder unavailable')
         with self.assertRaises(HouseholdReadError):
             await self.source.states(now, now, ['climate.room'], with_attributes=False)
+
+    async def test_probe_topology_looks_devices_up_without_registry_mapping(self):
+        self.entity_registry.entities = {entity:SimpleNamespace(entity_id=entity, device_id='probe', disabled_by=None)
+            for entity in ('sensor.air', 'sensor.humidity')}
+        self.device_registry._devices = {'probe':SimpleNamespace(via_device_id='bridge')}
+        self.rig.states['sensor.humidity'] = SimpleNamespace(attributes={'device_class':'humidity','state_class':'measurement'})
+        result = await self.source.probe_sources({'sensor.air'})
+        self.assertEqual(result['sensor.air']['companions'], ['sensor.humidity'])
+        self.assertIsNotNone(result['sensor.air']['cohort_key'])
 
     async def test_weather_port_uses_only_read_only_forecast_service(self):
         forecast = [{'temperature': 12}]
