@@ -169,7 +169,9 @@ from .heating_history import (capture_heating_history, HeatingRoomBinding, Heati
                               HeatingHistorySources, heating_history_sources, heating_history_window, heating_recent_window, accepted_heating_cursor, queue_probe_repair, next_probe_repair, probe_repair_windows)
 from .heating_lineage import validate_heating_lineage, heating_source_segments, heating_lineage_revision, matching_heating_assignments, with_room_thermometers
 from .room_thermometers import (present_key, wire as room_thermometer_wire, timeline as room_thermometer_timeline,
-    changed_from as room_thermometers_changed_from)
+    changed_from as room_thermometers_changed_from, normalised as room_thermometer_lists,
+    further_normalised, further_timeline, further_changed_from)
+from .room_thermometer_group import Member as RoomGroupMember, report_step
 from .thermal import (
     HOUSE_HISTORY_KEY,
     ROOM_TEMPERATURE_FLATLINE_HOURS,
@@ -323,6 +325,9 @@ class Household:
         self.optimisation_unplanned_services: list[str] = []
         self._attention: dict[str, dict[str, Any]] = {}
         self._flat_room_temperatures: dict[str, float] = {}
+        # Per room with further thermometers: what its latest captured interval
+        # was formed from (heating_history._group_status).
+        self.room_thermometer_group_status: dict[str, dict] = {}
         self.connection_health = ConnectionHealth(connection_store, ports.publish)
         client.connection_progress = self.connection_health.progress
         self.device_control_mapping_gaps: list[str] = []
@@ -524,7 +529,40 @@ class Household:
                           "detail": f"Home Assistant recorded {value:g} {unit} for {ROOM_TEMPERATURE_FLATLINE_HOURS} hours without a change.",
                           "next_step": "Check the sensor battery and connection, then look for a new temperature in Home Assistant.",
                           "fix": {"kind": "entity", "entity_id": entity}})
+        items.extend(self._room_group_attention())
         return sorted(items, key=lambda item: (order.get(item["severity"], 2), item["title"]))
+
+    def _room_group_attention(self):
+        """What a room's group of thermometers found: a source that stopped, or no reading at all."""
+        items = []
+        names = self.ports.area_names()
+
+        def named(entity):
+            state = self.ports.read_state(entity)
+            return (state.attributes.get("friendly_name") if state is not None else None) or entity
+
+        for room, status in sorted(self.room_thermometer_group_status.items()):
+            place = names.get(room, room)
+            for entity, source in sorted(status.get("sources", {}).items()):
+                if source.get("state") == "stuck":
+                    items.append({"key": f"room_thermometer_stuck:{entity}", "stage": "sensor_diagnostics",
+                        "severity": "warning", "title": f"{named(entity)}: temperature has stopped changing",
+                        "detail": f"The other thermometers in {place} have moved since this one last changed, so its readings are left out.",
+                        "next_step": "Check the sensor battery and connection. It is used again as soon as it reports a new temperature.",
+                        "fix": {"kind": "entity", "entity_id": entity}})
+            if status.get("reason") == "disagree":
+                items.append({"key": f"room_thermometers_disagree:{room}", "stage": "sensor_diagnostics",
+                    "severity": "warning", "title": f"{place}: its thermometers disagree",
+                    "detail": "Two thermometers in this room are further apart than they usually are, and nothing says which is right. No temperature is recorded for the room until they agree again.",
+                    "next_step": "Check whether one of them has been moved, covered or put near a heat source.",
+                    "fix": {"kind": "none"}})
+            elif status.get("reason") == "no_source":
+                items.append({"key": f"room_thermometers_missing:{room}", "stage": "sensor_diagnostics",
+                    "severity": "warning", "title": f"{place}: no thermometer is giving a usable reading",
+                    "detail": "No temperature is recorded for the room until one of its thermometers reports again.",
+                    "next_step": "Check the batteries and connections of the room's thermometers.",
+                    "fix": {"kind": "none"}})
+        return items
 
     def _pipeline_error(self, stage, error, *, fix=None, covered_by=None):
         """Each serialized stage clears only the failure its own success proves."""
@@ -1666,6 +1704,49 @@ class Household:
             _LOGGER.warning("Room thermometer lists unavailable: %s", error)
             return {}
 
+    def _room_groups(self) -> dict:
+        """Each room's further thermometers. Unreadable: every room is read from its own sensor alone."""
+        try:
+            return further_normalised(self.ports.room_thermometer_groups() or {})
+        except Exception as error:  # History must go on without them.
+            _LOGGER.warning("Room thermometer groups unavailable: %s", error)
+            return {}
+
+    async def _room_thermometer_steps(self, stored, entities, end) -> dict:
+        """Each group source's step, measured from a week of its raw reports at most once a day.
+
+        The step shows only in raw reports, which the Recorder keeps for days,
+        not in its statistics. The last measured step is kept, so a source
+        whose reports cannot be read today is what it was yesterday.
+        """
+        kept = stored.get("room_thermometer_steps")
+        kept = {entity: dict(row) for entity, row in kept.items() if entity in entities and isinstance(row, dict)} \
+            if isinstance(kept, dict) else {}
+        due = set()
+        for entity in entities:
+            try:
+                measured = datetime.fromisoformat(kept[entity]["at"])
+            except (KeyError, TypeError, ValueError):
+                due.add(entity)
+            else:
+                if end - measured >= timedelta(days=1) or measured > end:
+                    due.add(entity)
+        if due:
+            try:
+                async with asyncio.timeout(10):
+                    history = await self.ports.history.states(end - timedelta(days=7), end, sorted(due), with_attributes=False)
+            except (HouseholdReadError, TimeoutError) as error:
+                _LOGGER.debug("Room thermometer reports unavailable: %s", error)
+            else:
+                for entity in due:
+                    step = report_step([numeric_value(state) for _, state, _ in sorted(
+                        history.get(entity, ()), key=lambda row: row[0])])
+                    kept[entity] = {"at": end.isoformat(),
+                                    "step_c": step if step is not None else (kept.get(entity) or {}).get("step_c")}
+        if kept or "room_thermometer_steps" in stored:
+            stored["room_thermometer_steps"] = kept
+        return {entity: row["step_c"] for entity, row in kept.items() if type(row.get("step_c")) in (int, float)}
+
     @property
     def room_observations_supported(self) -> bool:
         return bool(self.data and self.data.get("room_observations") is True and self.data.get("subscription_active"))
@@ -1727,6 +1808,7 @@ class Household:
         room_air_probes: dict[str, str], outdoor_entity: str | None,
         start: datetime, end: datetime,
         read_energy, probe_topology=None, peak_statistics=None, probe_keys=None,
+        room_groups=None, group_steps=None, reference_since=None,
     ) -> HeatingHistoryCapture:
         """Native learning evidence, using the normal counter settlement owner."""
         return await capture_heating_history(
@@ -1734,20 +1816,29 @@ class Household:
             bindings=bindings, device_statistics=device_statistics,
             room_air_probes=room_air_probes, outdoor_entity=outdoor_entity,
             start=start, end=end, probe_topology=probe_topology, peak_statistics=peak_statistics,
-            probe_keys=probe_keys,
+            probe_keys=probe_keys, room_groups=room_groups, group_steps=group_steps, reference_since=reference_since,
         )
 
     async def _heating_history_upload(self, options, devices, end, cursor, *, include_history=True, lineage=None, stored=None):
         """Capture native heating evidence without modifying legacy actuals."""
         from .configuration_schema import shared_devices
         thermometers = self._room_thermometers()
+        further = self._room_groups()
+        # Which further thermometers count for each room when. Kept with the
+        # cursor like the rooms' own thermometers, for the same reason.
+        grouped = further_timeline(further)
         sources = heating_history_sources(
             shared_devices(devices, options), options.get(OPT_DEVICE_CONTROL_MAPPINGS, {}),
             options.get("rooms", {}), self.ports.read_state,
             outdoor_entity=options.get(OPT_OUTDOOR_TEMPERATURE_ENTITY),
-            pool_water_entity=options.get(OPT_POOL_WATER_TEMPERATURE_ENTITY), thermometers=thermometers)
+            pool_water_entity=options.get(OPT_POOL_WATER_TEMPERATURE_ENTITY), thermometers=thermometers,
+            room_groups=grouped)
         if not sources.bindings:
             return None, None, None
+        grouped = sources.room_groups
+        members = {room: [RoomGroupMember(entry["entity_id"], datetime.fromisoformat(entry["from"]),
+                                          datetime.fromisoformat(entry["until"]) if entry.get("until") else None)
+                          for entry in further[room]] for room in grouped}
         lineage = validate_heating_lineage(lineage) if lineage is not None else None
         sources = replace(sources, lineage_revision=heating_lineage_revision(sources, lineage))
         # Which thermometer served each room when. Kept with the cursor, so a
@@ -1763,6 +1854,8 @@ class Household:
             sources = replace(sources, peak_device_keys=())
         ledger = stored["counter_peak_evidence"] = validate_counter_evidence(stored.get("counter_peak_evidence"))
         sources = await prepare_heating_counter_evidence(self.ports.history, sources, lineage, ledger, end)
+        group_steps = await self._room_thermometer_steps(stored, {member.entity_id for listed in members.values()
+            for member in listed} | {sources.room_air_probes[room] for room in members}, end) if members else {}
         # Durable evidence must precede derived observations, including a
         # partial successful refresh followed by an unavailable source.
         await self._store.async_save(stored)
@@ -1782,6 +1875,9 @@ class Household:
             if (isinstance(room_cursor, dict) and room_cursor.get("signature") != room_sources.signature
                     and room_cursor.get("steady") == room_sources.steady_signature and "thermometers" in room_cursor):
                 differs = room_thermometers_changed_from(room_cursor["thermometers"], dated)
+                # A cursor written before rooms had further thermometers had none.
+                regrouped = further_changed_from(room_cursor.get("further", {}), grouped)
+                differs = None if differs is None or regrouped is None else min(differs, regrouped)
                 thermometers_differ = (differs if thermometers_differ is ... else
                     None if differs is None or thermometers_differ is None else min(thermometers_differ, differs))
                 if differs is not None:
@@ -1797,7 +1893,7 @@ class Household:
                 room_sources, room_cursor, end, room_count=len(sources.bindings))
             windows.setdefault((recent_start, recent_end), []).append(binding)
             next_cursor = {"source_key": binding.source_key, "signature": room_sources.signature,
-                           "steady": room_sources.steady_signature, "thermometers": dated,
+                           "steady": room_sources.steady_signature, "thermometers": dated, "further": grouped,
                            "accepted_until": recent_end.isoformat(),
                            "before": room_cursor["before"] if isinstance(room_cursor, dict)
                            and room_cursor.get("signature") == room_sources.signature
@@ -1819,8 +1915,11 @@ class Household:
         try:
             # Resolve the complete configured source roster, not just this
             # chunk's epochs, so the fingerprint stays stable while paging.
+            # A room's further thermometers are part of the roster: one that
+            # joins a room changes what the room's readings are from then on.
             topology = await self.ports.history.probe_sources(set(sources.room_air_probes.values()) |
-                {row["observed_temperature_entity_id"] for row in matching_heating_assignments(sources, lineage)})
+                {row["observed_temperature_entity_id"] for row in matching_heating_assignments(sources, lineage)} |
+                {member.entity_id for listed in members.values() for member in listed})
             signature = sha256(json.dumps(topology, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
             topology_available = True
             parts = {entity: sha256(json.dumps(facts, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -1855,6 +1954,20 @@ class Household:
         segments = [(segment, {binding.room_key for binding in bindings}, [start.isoformat(),finish.isoformat()])
             for (start, finish), bindings in windows.items()
             for segment in heating_source_segments(sources, lineage, start, finish)]
+        dated_lists = room_thermometer_lists(thermometers)
+        assigned = matching_heating_assignments(sources, lineage) if members else []
+
+        def serving_since(room, entity, at):
+            """When the sensor that reads the room in this stretch began to: nothing it read before says anything about this room."""
+            for row in assigned:
+                if (row["room_key"] == room and row["observed_temperature_entity_id"] == entity
+                        and datetime.fromisoformat(row["valid_from"]) <= at < datetime.fromisoformat(row["valid_to"])):
+                    since = datetime.fromisoformat(row["valid_from"])
+                    return since if since.year > 1900 else None
+            entries = [entry for entry in dated_lists.get(room, []) if entry.get("entity_id") == entity and entry.get("from")]
+            return datetime.fromisoformat(entries[-1]["from"]) if entries else None
+
+        statuses = {}
         # Rooms sharing a cursor share Recorder reads. A rejected source can
         # retry its own range while accepted rooms continue the backfill.
         for segment, selected_rooms, window in segments:
@@ -1869,7 +1982,9 @@ class Household:
                 bindings=bindings, device_statistics={key: resolved.device_statistics[key]
                     for binding in bindings for key in binding.device_keys if key in resolved.device_statistics},
                 room_air_probes=resolved.room_air_probes, outdoor_entity=resolved.outdoor_entity,
-                probe_keys=resolved.probe_keys,
+                probe_keys=resolved.probe_keys, room_groups=members, group_steps=group_steps,
+                reference_since={room: serving_since(room, resolved.room_air_probes[room], segment.start)
+                                 for room in members if room in resolved.room_air_probes},
                 start=segment.start, end=segment.end, probe_topology=topology, read_energy=reader.changes,
                 peak_statistics={key: entity for key, entity in resolved.peak_statistics.items()
                                  if any(key in binding.device_keys for binding in bindings)})
@@ -1881,6 +1996,17 @@ class Household:
                     failed_windows.append(window)
             for row in captured.probe_observations:
                 probe_rows[(row["start"], row["duration_s"])] = row
+            for room, status in (getattr(captured, "room_groups", None) or {}).items():
+                if room not in statuses or status["at"] > statuses[room]["at"]:
+                    statuses[room] = status
+        # What the newest interval of each room was formed from, for its settings and warnings.
+        latest = {room: status if room not in self.room_thermometer_group_status
+                  or status["at"] >= self.room_thermometer_group_status[room]["at"] else self.room_thermometer_group_status[room]
+                  for room, status in statuses.items()}
+        latest = {**{room: status for room, status in self.room_thermometer_group_status.items() if room in members}, **latest}
+        if latest != self.room_thermometer_group_status:
+            self.room_thermometer_group_status = latest
+            self.ports.publish()
         return list(rows.values()), list(probe_rows.values()), pending
 
     async def _outdoor_temperature_quarters(

@@ -777,6 +777,11 @@ class ShsEnergyConfigPanel extends HTMLElement {
       this._render();
       return;
     }
+    if (element.dataset.groupThermometer !== undefined) {
+      // Kept through the editor's own refreshes; nothing is saved until the button is pressed.
+      this._groupDraft = {room: element.dataset.roomKey, source: element.value};
+      return;
+    }
     if (element.dataset.standaloneProbe !== undefined) {
       const room = element.dataset.roomKey;
       this._standaloneProbeDraft = {room, source: element.value, revision: this._data.revision};
@@ -889,6 +894,10 @@ class ShsEnergyConfigPanel extends HTMLElement {
     }
     else if (action === "redate-room-thermometer" || action === "remove-room-thermometer") {
       void this._changeRoomThermometer(action.replaceAll("-", "_"), button.dataset.roomKey, Number(button.dataset.index));
+    }
+    else if (action === "add-room-group-thermometer" || action === "remove-room-group-thermometer" || action === "redate-room-group-thermometer") {
+      void this._changeRoomGroup(action.replaceAll("-", "_"), button.dataset.roomKey,
+        button.dataset.index === undefined ? null : Number(button.dataset.index));
     }
     else if (action === "open-doorway-form") {
       this._doorwayForm = { room: button.dataset.roomKey, connectedRoom: "" };
@@ -1722,7 +1731,8 @@ class ShsEnergyConfigPanel extends HTMLElement {
           ${target ? `<p>${this._escape(probe || "No room temperature probe shown")}</p>
             <button type="button" class="text" data-action="edit-field" data-field-token="${this._escape(target.token)}">Edit room temperature probe</button>`
             : this._renderStandaloneRoomProbe(room, probe)}
-          ${this._renderRoomThermometers(room)}</div>
+          ${this._renderRoomThermometers(room)}
+          ${this._renderRoomGroup(room, probe)}</div>
           ${this._renderRoomConnections(room, rooms)}
           <div class="workspace-panel"><h3>Devices</h3>
           ${devices.length ? devices.map(device => `<button type="button" class="text" data-action="edit-device" data-device-key="${this._escape(device.key)}">${this._escape(device.name)}</button>`).join("") : "<p>No SHS devices in this room.</p>"}</div>`
@@ -1776,6 +1786,117 @@ class ShsEnergyConfigPanel extends HTMLElement {
       </li>`).join("")}</ul>
       ${error ? `<p id="room-thermometer-error" role="alert">${this._escape(error)}</p>` : ""}
     </div>`;
+  }
+
+  // What one of the room's thermometers is doing for the room's temperature.
+  _groupSourceText(source, own) {
+    const degrees = value => `${Number(value).toFixed(1)} °C`;
+    const facts = [];
+    if (!own && source.offset_c !== null && source.offset_c !== undefined) {
+      const offset = Number(source.offset_c);
+      facts.push(Math.abs(offset) < 0.05 ? "Reads the same as the probe." : `Reads ${degrees(Math.abs(offset))} ${offset > 0 ? "higher" : "lower"} than the probe, which is allowed for.`);
+    }
+    if (source.step_c !== null && source.step_c !== undefined) facts.push(`Reports in steps of about ${degrees(source.step_c)}.`);
+    const states = own ? {
+      stuck: "The probe has stopped changing. Its readings are left out until it reports a new temperature.",
+      absent: "The probe is not reporting.",
+      left_out: "Left out just now: it reads differently from the room's other thermometers.",
+    } : {
+      measuring: "Measures the room together with the probe.",
+      ready: "Checks the probe, and takes over if the probe stops.",
+      standing_in: "Standing in for the probe, which is not giving a usable reading.",
+      watching: `Only checks whether the probe has stopped.${source.spread_c !== null && source.spread_c !== undefined ? ` It strays ${degrees(source.spread_c)} from the probe, too far to stand in for it.` : ""}`,
+      learning: "Needs a day of readings beside the probe before it is used.",
+      stuck: "Has stopped changing. Its readings are left out until it reports a new temperature.",
+      left_out: "Left out just now: it reads differently from the room's other thermometers.",
+      absent: "Not reporting.",
+    };
+    // The probe is only mentioned when something is wrong with it.
+    if (own) return states[source.state] ?? "";
+    const state = states[source.state] ?? "Waiting for its next readings.";
+    return [state, ...(source.state === "watching" ? facts.slice(1) : facts)].join(" ");
+  }
+
+  // The room's further thermometers: checked against the probe, and standing in for it.
+  _renderRoomGroup(room, probe) {
+    if (!probe) return "";
+    const record = this._data.room_thermometers?.[room];
+    const members = record?.more || [];
+    const taken = new Set([probe, ...members.map(member => member.entity_id)]);
+    const choices = (this._data.entities || []).filter(entity => entity.area_id === room &&
+      entity.domain === "sensor" && entity.device_class === "temperature" &&
+      entity.state_class === "measurement" && entity.unit === "°C" && !taken.has(entity.entity_id));
+    const draft = this._groupDraft?.room === room && choices.some(entity => entity.entity_id === this._groupDraft.source)
+      ? this._groupDraft.source : "";
+    const error = this._groupError?.room === room ? this._groupError.message : "";
+    const busy = this._saving ? "disabled" : "";
+    const reading = record?.reading;
+    const trouble = reading?.reason === "disagree" ? "The room's thermometers disagree and nothing says which is right, so no temperature is recorded for the room until they agree again."
+      : reading?.reason === "no_source" ? "None of the room's thermometers is giving a usable reading, so no temperature is recorded for the room." : "";
+    const own = members.length && record?.own?.state ? this._groupSourceText(record.own, true) : "";
+    return `<div class="thermometer-group" data-room-group="${this._escape(room)}">
+      <h4>More thermometers in this room</h4>
+      <p>Add any other temperature sensor that is in this room, such as the one in a smoke alarm. SHS checks the room's thermometers against each other: one that stops reporting is noticed and another takes over, and a reading that only one of them shows is left out. The room's temperature stays on the probe's scale. A sensor counts from when you add it. Set an earlier time only if it has been in this room since then.</p>
+      ${trouble ? `<p role="status" data-group-trouble>${this._escape(trouble)}</p>` : ""}
+      ${own ? `<p data-group-own>${this._escape(own)}</p>` : ""}
+      ${members.length ? `<ul>${members.map((member, index) => `<li>
+        <strong>${this._escape(member.name)}</strong>
+        <span data-group-state>${this._escape(this._groupSourceText(member, false))}</span>
+        <label>In this room since
+          <input type="datetime-local" data-group-since="${index}" value="${this._escape(this._localInput(member.from))}"></label>
+        <button type="button" class="text" data-action="redate-room-group-thermometer" data-room-key="${this._escape(room)}" data-index="${index}" ${busy}>Save date</button>
+        <button type="button" class="text" data-action="remove-room-group-thermometer" data-room-key="${this._escape(room)}" data-index="${index}" ${busy}>Remove</button>
+      </li>`).join("")}</ul>` : ""}
+      ${choices.length ? `<div class="field"><label>Add a thermometer
+        <select data-group-thermometer data-room-key="${this._escape(room)}" ${error ? 'aria-invalid="true" aria-describedby="room-group-error"' : ""}>
+          <option value="">Choose a sensor</option>
+          ${choices.map(entity => `<option value="${this._escape(entity.entity_id)}" ${entity.entity_id === draft ? "selected" : ""}>${this._escape(entity.name)}</option>`).join("")}
+        </select></label></div>
+        <button type="button" class="primary" data-action="add-room-group-thermometer" data-room-key="${this._escape(room)}" ${busy}>Add thermometer</button>`
+        : `<p>${members.length ? "Every other temperature sensor Home Assistant has in this room is already listed." : "Home Assistant has no other temperature sensor in this room."}</p>`}
+      ${error ? `<p id="room-group-error" role="alert">${this._escape(error)}</p>` : ""}
+    </div>`;
+  }
+
+  async _changeRoomGroup(action, room, index) {
+    if (this._saving) return;
+    const panel = this.shadowRoot.querySelector(`[data-room-group="${CSS.escape(room)}"]`);
+    const request = {action, config_entry: this._entryId, room_key: room};
+    if (action === "add_room_group_thermometer") {
+      request.entity_id = panel?.querySelector("[data-group-thermometer]")?.value || "";
+      if (!request.entity_id) {
+        this._groupError = {room, message: "Choose a sensor to add."};
+        this._render();
+        return;
+      }
+    } else {
+      request.index = index;
+      if (action === "redate_room_group_thermometer") {
+        const input = panel?.querySelector(`[data-group-since="${index}"]`);
+        const entered = input?.value ? new Date(input.value) : null;
+        if (!entered || Number.isNaN(entered.getTime())) {
+          this._groupError = {room, message: "Give the time the thermometer was put in this room."};
+          this._render();
+          return;
+        }
+        request.since = entered.toISOString();
+      }
+    }
+    this._saving = true;
+    this._pollRevision = (this._pollRevision || 0) + 1;
+    this._groupError = null;
+    this._render();
+    try {
+      const data = await this._request(request);
+      this._groupDraft = null;
+      this._mergePanel(data);
+      this._acceptRefresh(data);
+    } catch (error) {
+      this._groupError = {room, message: error.field_errors?.room_group_thermometer?.[0] || this._errorMessage(error)};
+    } finally {
+      this._saving = false;
+      this._render();
+    }
   }
 
   async _changeRoomThermometer(action, room, index) {

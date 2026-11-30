@@ -1,0 +1,108 @@
+import {expect, test} from '@playwright/test';
+
+// Synthetic room and sensors: the room's further thermometers in its settings.
+test('adds, redates and removes a further thermometer and says what each source is doing', async ({page}) => {
+  const probe = 'sensor.synthetic_hall_temperature';
+  const alarm = 'sensor.synthetic_hall_alarm_temperature';
+  const second = 'sensor.synthetic_hall_second_temperature';
+  const sensor = (entity_id: string, name: string, area_id = 'hall') =>
+    ({entity_id, name, domain: 'sensor', area_id, device_class: 'temperature', state_class: 'measurement', unit: '°C'});
+  let data: Record<string, unknown>;
+  const requests: Record<string, unknown>[] = [];
+  let more: Record<string, unknown>[] = [];
+  const thermometers = () => ({hall: {entries: [{name: 'Hall probe', from: null, present: true}], moved_to: null, moved_at: null,
+    ...(more.length ? {more, own: {state: 'measuring', step_c: 0.5}, reading: {at: '2026-03-10T10:00:00+00:00', value: 19.4, reason: null}} : {})}});
+  await page.route('**/api/configuration/get', async route => {
+    if (!data) {
+      const base = await (await route.fetch()).json();
+      data = {...base, rooms: {hall: 'Hall', office: 'Office'}, devices: [],
+        entities: [sensor(probe, 'Hall probe'), sensor(alarm, 'Hall smoke alarm'), sensor(second, 'Hall second sensor'),
+          sensor('sensor.synthetic_office_temperature', 'Office probe', 'office')],
+        configuration: {...base.configuration, rooms: {hall: {temperature_entity_id: probe}}}};
+    }
+    await route.fulfill({json: {...data, room_thermometers: thermometers()}});
+  });
+  await page.route('**/api/configuration/*_room_group_thermometer', async route => {
+    const body = {...route.request().postDataJSON(), action: new URL(route.request().url()).pathname.split('/').pop()};
+    requests.push(body);
+    if (body.action === 'add_room_group_thermometer' && body.entity_id === second) {
+      await route.fulfill({status: 409, json: {message: 'Not saved', field_errors: {room_group_thermometer: ['Choose a Celsius temperature sensor in this room with recorder statistics.']}}});
+      return;
+    }
+    if (body.action === 'add_room_group_thermometer') {
+      more = [{entity_id: alarm, name: 'Hall smoke alarm', from: '2026-03-01T08:00:00.000Z',
+        state: 'ready', step_c: 1, offset_c: -0.4, spread_c: 0.3, hours: 168}];
+    } else if (body.action === 'redate_room_group_thermometer') {
+      more = [{...more[0], from: body.since, state: 'stuck'}];
+    } else {
+      more = [];
+    }
+    await route.fulfill({json: {...data, room_thermometers: thermometers()}});
+  });
+  await page.goto('./#settings');
+  const editor = page.locator('shs-configuration-editor');
+  await editor.getByRole('button', {name: 'Rooms', exact: true}).click();
+  await editor.getByRole('button', {name: 'Hall', exact: true}).click();
+  const group = editor.locator('.thermometer-group');
+  await expect(group.getByRole('heading', {name: 'More thermometers in this room'})).toBeVisible();
+  await expect(group.getByText('such as the one in a smoke alarm')).toBeVisible();
+
+  // Only the room's other temperature sensors are offered: not its probe, not another room's.
+  const picker = group.getByRole('combobox', {name: 'Add a thermometer'});
+  await expect(picker.locator('option')).toHaveText(['Choose a sensor', 'Hall smoke alarm', 'Hall second sensor']);
+  await group.getByRole('button', {name: 'Add thermometer'}).click();
+  await expect(group.getByRole('alert')).toHaveText('Choose a sensor to add.');
+  expect(requests).toHaveLength(0);
+  await picker.selectOption(second);
+  await group.getByRole('button', {name: 'Add thermometer'}).click();
+  await expect(group.getByRole('alert')).toHaveText('Choose a Celsius temperature sensor in this room with recorder statistics.');
+  await picker.selectOption(alarm);
+  await group.getByRole('button', {name: 'Add thermometer'}).click();
+  await expect(group.getByRole('listitem')).toHaveCount(1);
+  expect(requests.at(-1)).toMatchObject({action: 'add_room_group_thermometer', room_key: 'hall', entity_id: alarm});
+  const member = group.getByRole('listitem');
+  await expect(member.getByText('Hall smoke alarm')).toBeVisible();
+  await expect(member.locator('[data-group-state]')).toHaveText(
+    'Checks the probe, and takes over if the probe stops. Reads 0.4 °C lower than the probe, which is allowed for. Reports in steps of about 1.0 °C.');
+  await expect(picker.locator('option')).toHaveText(['Choose a sensor', 'Hall second sensor']);
+
+  // The time it has really been in the room.
+  await member.getByLabel('In this room since').fill('2026-02-01T09:30');
+  await member.getByRole('button', {name: 'Save date'}).click();
+  await expect(member.locator('[data-group-state]')).toContainText('Has stopped changing.');
+  expect(requests.at(-1)).toMatchObject({action: 'redate_room_group_thermometer', room_key: 'hall', index: 0});
+  expect(new Date(String(requests.at(-1)!.since)).getTime()).toBe(new Date('2026-02-01T09:30').getTime());
+
+  await member.getByRole('button', {name: 'Remove'}).click();
+  await expect(group.getByRole('listitem')).toHaveCount(0);
+  expect(requests.at(-1)).toMatchObject({action: 'remove_room_group_thermometer', room_key: 'hall', index: 0});
+  await expect(picker.locator('option')).toHaveText(['Choose a sensor', 'Hall smoke alarm', 'Hall second sensor']);
+
+  // A room without a probe has nothing to check further thermometers against.
+  await editor.getByRole('button', {name: 'Office', exact: true}).click();
+  await expect(editor.locator('.thermometer-group')).toHaveCount(0);
+});
+
+test('says when none of a room\'s thermometers gives a usable reading', async ({page}) => {
+  const probe = 'sensor.synthetic_hall_temperature';
+  await page.route('**/api/configuration/get', async route => {
+    const base = await (await route.fetch()).json();
+    await route.fulfill({json: {...base, rooms: {hall: 'Hall'}, devices: [],
+      entities: [{entity_id: probe, name: 'Hall probe', domain: 'sensor', area_id: 'hall', device_class: 'temperature', state_class: 'measurement', unit: '°C'}],
+      configuration: {...base.configuration, rooms: {hall: {temperature_entity_id: probe}}},
+      room_thermometers: {hall: {entries: [{name: 'Hall probe', from: null, present: true}], moved_to: null, moved_at: null,
+        more: [{entity_id: 'sensor.synthetic_ceiling', name: 'Hall ceiling sensor', from: '2026-03-01T08:00:00.000Z', state: 'watching', step_c: 1, offset_c: 0.2, spread_c: 2.9, hours: 168}],
+        own: {state: 'stuck', step_c: 0.5}, reading: {at: '2026-03-10T10:00:00+00:00', value: null, reason: 'no_source'}}}}});
+  });
+  await page.goto('./#settings');
+  const editor = page.locator('shs-configuration-editor');
+  await editor.getByRole('button', {name: 'Rooms', exact: true}).click();
+  const group = editor.locator('.thermometer-group');
+  await expect(group.locator('[data-group-trouble]')).toHaveText(
+    "None of the room's thermometers is giving a usable reading, so no temperature is recorded for the room.");
+  await expect(group.locator('[data-group-own]')).toContainText('The probe has stopped changing.');
+  await expect(group.locator('[data-group-state]')).toHaveText(
+    'Only checks whether the probe has stopped. It strays 2.9 °C from the probe, too far to stand in for it. Reports in steps of about 1.0 °C.');
+  await expect(group.getByText('Home Assistant has no other temperature sensor in this room.')).toHaveCount(0);
+  await expect(group.getByText('Every other temperature sensor Home Assistant has in this room is already listed.')).toBeVisible();
+});

@@ -701,6 +701,9 @@ class HeatPumpSourceTests(unittest.TestCase):
         # Added with the rooms' dated thermometers and empty until one changes,
         # so it is left out of the identity the same way.
         self.assertEqual(identity.pop("probe_keys"), {})
+        # Added with the rooms' further thermometers and empty for a home that
+        # has none, so it is left out the same way.
+        self.assertEqual(identity.pop("room_groups"), {})
         before = sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         self.assertEqual(value.signature, before)
 

@@ -67,7 +67,7 @@ def native_probe_bounds(rows, start, end, seconds):
     return result
 
 
-def probe_interval_facts(at, duration, probes, topology, bounds, means, keys=None):
+def probe_interval_facts(at, duration, probes, topology, bounds, means, keys=None, formed=None):
     def unchanged(entity):
         current = bounds.get(entity, {}).get(at)
         previous = bounds.get(entity, {}).get(at - timedelta(seconds=duration))
@@ -82,6 +82,12 @@ def probe_interval_facts(at, duration, probes, topology, bounds, means, keys=Non
         own = unchanged(entity)
         companions = metadata.get('companions') or []
         changes = [unchanged(companion) for companion in companions]
+        # A room with further thermometers carries one temperature formed from
+        # them. Whether the room's own sensor moved says nothing about that
+        # temperature unless it alone formed it.
+        used = (formed or {}).get(room, {}).get(at)
+        if used is not None and used != (entity,):
+            own, changes = None, []
         joint = None if own is None or not changes or any(value is None for value in changes) else own and all(changes)
         # A room's thermometer keeps the key its readings are sent under, whatever its entity is called now.
         facts.append({'source_key':(keys or {}).get(room) or sha256(entity.encode()).hexdigest(), 'area_key':room,

@@ -18,6 +18,70 @@ def options(**rooms):
     return {'rooms': {room: {'temperature_entity_id': entity} for room, entity in rooms.items() if entity}}
 
 
+ALARM = 'sensor.synthetic_alarm_air'
+
+
+class FurtherThermometerRecordTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.clock, self.registry = [NOW], {A: 'registry-a', B: 'registry-b', ALARM: 'registry-alarm'}
+        self.record = self.opened()
+        await self.record.load(options(hall=A))
+
+    def opened(self):
+        return RoomThermometers(RecordStore(self.root/'room_thermometers.json'), registry_ids=lambda: self.registry, now=lambda: self.clock[0])
+
+    async def test_a_further_thermometer_is_kept_beside_the_settings_and_survives_a_restart(self):
+        before = (self.root/'room_thermometers.json').read_text()
+        self.assertNotIn('more', before, 'a home without further thermometers keeps the record it had')
+        await self.record.add_further('hall', ALARM)
+        self.assertEqual(self.record.further(), {'hall': [{'entity_id': ALARM, 'registry_id': 'registry-alarm', 'from': NOW.isoformat(), 'until': None}]})
+        again = self.opened()
+        await again.load(options(hall=A))
+        self.assertEqual(again.further(), self.record.further())
+        self.assertEqual(again.current(), self.record.current())
+        with self.assertRaises(ValueError):
+            await again.add_further('hall', ALARM)
+        # Given the time it has really been in the room.
+        earlier = (NOW - timedelta(days=9)).isoformat()
+        await again.redate_further('hall', 0, earlier)
+        self.assertEqual(again.further()['hall'][0]['from'], earlier)
+        # Taken out, it keeps the time it counted for.
+        self.clock[0] = NOW + timedelta(days=1)
+        await again.remove_further('hall', 0)
+        self.assertEqual(again.further()['hall'][0]['until'], (NOW + timedelta(days=1)).isoformat())
+        self.assertNotIn('more', again.described({}, {})['hall'])
+
+    async def test_the_rooms_settings_show_what_each_source_is_doing(self):
+        await self.record.add_further('hall', ALARM)
+        plain = self.record.described({A: 'Hall air', ALARM: 'Hall alarm'}, {})['hall']
+        self.assertEqual(plain['more'], [{'entity_id': ALARM, 'name': 'Hall alarm', 'from': NOW.isoformat(), 'state': None}])
+        self.assertIsNone(plain['reading'])
+        status = {'hall': {'at': NOW.isoformat(), 'value': 19.4, 'reason': None, 'sources': {
+            A: {'state': 'stuck', 'step_c': 0.5},
+            ALARM: {'state': 'standing_in', 'step_c': 1.0, 'offset_c': -0.4, 'spread_c': 0.3, 'hours': 168}}}}
+        shown = self.record.described({A: 'Hall air', ALARM: 'Hall alarm'}, {}, status)['hall']
+        self.assertEqual(shown['more'][0], {'entity_id': ALARM, 'name': 'Hall alarm', 'from': NOW.isoformat(),
+            'state': 'standing_in', 'step_c': 1.0, 'offset_c': -0.4, 'spread_c': 0.3, 'hours': 168})
+        self.assertEqual(shown['own']['state'], 'stuck')
+        self.assertEqual(shown['reading'], {'at': NOW.isoformat(), 'value': 19.4, 'reason': None})
+
+    async def test_a_further_thermometer_made_the_rooms_own_is_no_longer_a_further_one_and_a_rename_is_followed(self):
+        await self.record.add_further('hall', ALARM)
+        self.registry = {A: 'registry-a', 'sensor.synthetic_hall_alarm': 'registry-alarm'}
+
+        async def rewrite(names):
+            raise AssertionError('no setting names a further thermometer')
+        await self.record.follow_renames(rewrite)
+        self.assertEqual(self.record.further()['hall'][0]['entity_id'], 'sensor.synthetic_hall_alarm')
+        self.clock[0] = NOW + timedelta(hours=2)
+        await self.record.settings_saved(options(hall='sensor.synthetic_hall_alarm'))
+        self.assertEqual(self.record.further()['hall'][0]['until'], (NOW + timedelta(hours=2)).isoformat())
+        self.assertEqual(self.record.current()['hall'][-1]['entity_id'], 'sensor.synthetic_hall_alarm')
+
+
 class RoomThermometerRecordTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.temp = tempfile.TemporaryDirectory()
