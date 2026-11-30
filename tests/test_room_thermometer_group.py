@@ -404,6 +404,88 @@ class RoomThermometerGroupExchangeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(pending["rooms"]["room_a"]["before"], walked)
         self.assertGreaterEqual(min(call["start"] for call in calls), reached - timedelta(hours=2), "sending goes on from where it had got to")
 
+    async def two_heated_rooms(self):
+        devices, mappings, rooms = source_fixture()
+        devices.append({"key": "heater_b", "statistic_id": "sensor.energy_b", "category": "heating", "planning_role": "controllable",
+                        "control_type": "switch_schedule", "mapping_summary": {"room_key": "room_b"}})
+        mappings["heater_b"] = {"control_type": "switch_schedule", "temperature_entity_id": "sensor.air_b", "actuator_entity_ids": ["climate.heater_b"]}
+        probes = {room: value["temperature_entity_id"] for room, value in rooms.items()}
+        state = {"more": {}, "lists": rt.seeded({}, probes)}
+        rig = Rig(options={"rooms": rooms, "device_control_mappings": mappings})
+        rig.household.ports = replace(rig.household.ports, room_thermometers=lambda: state["lists"], room_thermometer_groups=lambda: state["more"])
+        rig.household.capture_heating_history = AsyncMock(return_value=SimpleNamespace(observations=[], probe_observations=[], diagnostics={}))
+        rig.history.states = AsyncMock(return_value={})
+        reply = {"heating_observations_accepted": 0, "heating_probe_observations_accepted": 0, "heating_observations_accepted_by_source": []}
+        lineage = {"revision": "synthetic", "assignments": []}
+        end = BEGIN + timedelta(days=30)
+        _, _, pending = await rig.household._heating_history_upload(rig.options, devices, end, None, lineage=lineage)
+        cursor = accepted_heating_cursor(reply, [], pending, probe_observations=[])
+        walked = (end - timedelta(days=400)).isoformat()
+        for room in cursor["rooms"].values():
+            room["before"] = walked
+        self.assertEqual(set(cursor["rooms"]), {"room_a", "room_b"})
+
+        async def upload(at, cursor):
+            rig.household.capture_heating_history.reset_mock()
+            _, _, pending = await rig.household._heating_history_upload(rig.options, devices, at, cursor, lineage=lineage)
+            calls = [call.kwargs for call in rig.household.capture_heating_history.call_args_list]
+            starts = {room: min(call["start"] for call in calls if any(binding.room_key == room for binding in call["bindings"]))
+                      for room in ("room_a", "room_b")}
+            return pending, starts, accepted_heating_cursor(reply, [], pending, cursor, probe_observations=[])
+        return rig, state, probes, end, walked, cursor, upload
+
+    async def test_only_the_room_whose_thermometers_changed_sends_its_history_again(self):
+        rig, state, probes, end, walked, cursor, upload = await self.two_heated_rooms()
+        # A further thermometer is given to one room, counting from twenty days before.
+        added = end + timedelta(hours=2)
+        since = added - timedelta(days=20)
+        state["more"] = rt.further_added({}, "room_a", COARSE, now=added, since=since.isoformat())
+        pending, starts, cursor = await upload(added + timedelta(hours=1), cursor)
+        self.assertLess(starts["room_a"], since)
+        self.assertGreaterEqual(starts["room_a"], since - timedelta(hours=2))
+        # The other room goes on from where it was: nothing of its past is read or sent again.
+        self.assertGreaterEqual(starts["room_b"], end - timedelta(hours=2))
+        self.assertEqual({room: row["before"] for room, row in pending["rooms"].items()}, {"room_a": walked, "room_b": walked})
+        self.assertEqual(datetime.fromisoformat(pending["rooms"]["room_b"]["accepted_until"]), added + timedelta(hours=1))
+        self.assertLess(datetime.fromisoformat(pending["rooms"]["room_a"]["accepted_until"]), since + timedelta(days=2))
+        # Catching up alone, it moves in longer steps than when every room shares the upload.
+        self.assertEqual(datetime.fromisoformat(pending["rooms"]["room_a"]["accepted_until"]) - starts["room_a"], timedelta(hours=12))
+        # The room sending again carries the home's thermometer readings for that time, so they are not read again for every room.
+        self.assertEqual(pending["probe_evidence"].get("repair_windows", []), [])
+        # The next step goes on from there, and still only that room.
+        pending, starts, cursor = await upload(added + timedelta(hours=1, minutes=1), cursor)
+        self.assertLess(starts["room_a"], since + timedelta(days=2))
+        self.assertGreaterEqual(starts["room_b"], added - timedelta(hours=2))
+
+    async def test_an_exchanged_thermometer_sends_only_its_own_rooms_history_again(self):
+        rig, state, probes, end, walked, cursor, upload = await self.two_heated_rooms()
+        swapped = end + timedelta(hours=2)
+        moved = swapped - timedelta(days=5)
+        state["lists"] = rt.recorded(state["lists"], {**probes, "room_a": FINE}, now=swapped, since={"room_a": moved.isoformat()},
+                                     registry_ids={FINE: "registry-fine"})
+        rig.options = {"rooms": {**rig.options["rooms"], "room_a": {"temperature_entity_id": FINE}},
+            "device_control_mappings": {**rig.options["device_control_mappings"],
+                "heater": {**rig.options["device_control_mappings"]["heater"], "temperature_entity_id": FINE}}}
+        pending, starts, cursor = await upload(swapped + timedelta(hours=1), cursor)
+        self.assertLess(starts["room_a"], moved)
+        self.assertGreaterEqual(starts["room_b"], end - timedelta(hours=2))
+        self.assertEqual(pending["rooms"]["room_b"]["before"], walked)
+        self.assertEqual(pending["probe_evidence"].get("repair_windows", []), [])
+
+    async def test_a_change_in_a_room_that_sends_no_history_of_its_own_is_read_again_for_the_home(self):
+        rig, state, probes, end, walked, cursor, upload = await self.two_heated_rooms()
+        # room_c has a thermometer and no heater, so no room sends its readings again by itself.
+        added = end + timedelta(hours=2)
+        since = added - timedelta(days=3)
+        state["more"] = rt.further_added({}, "room_c", COARSE, now=added, since=since.isoformat())
+        pending, starts, cursor = await upload(added + timedelta(hours=1), cursor)
+        repairs = pending["probe_evidence"].get("repair_windows", [])
+        self.assertTrue(repairs)
+        self.assertTrue(all(datetime.fromisoformat(start) >= since.replace(minute=0) for start, _ in repairs), repairs)
+        # The heated rooms' own sending does not move back.
+        self.assertEqual({room: row["before"] for room, row in pending["rooms"].items()}, {"room_a": walked, "room_b": walked})
+        self.assertGreaterEqual(datetime.fromisoformat(pending["rooms"]["room_a"]["accepted_until"]), added)
+
     async def test_what_a_rooms_group_found_is_kept_for_its_settings_and_raises_a_warning(self):
         devices, mappings, rooms = source_fixture()
         now = BEGIN + timedelta(days=30)

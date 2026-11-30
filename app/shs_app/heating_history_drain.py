@@ -67,6 +67,14 @@ class HeatingHistoryDrain:
             before = room.get('before')
             if not before or datetime.fromisoformat(before).astimezone(timezone.utc) > earliest:
                 return True
+            # A room sending its history again from an earlier time, or back
+            # after an outage, is behind until it reaches the present. It is
+            # drained at the same pace as the older history, not once a minute.
+            try:
+                if datetime.fromisoformat(str(room.get('accepted_until'))).astimezone(timezone.utc) < end - timedelta(hours=3):
+                    return True
+            except (TypeError, ValueError):
+                pass
         return False
 
     async def plan_exchange(self):

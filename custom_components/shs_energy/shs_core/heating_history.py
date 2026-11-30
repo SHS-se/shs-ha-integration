@@ -188,8 +188,12 @@ def heating_history_sources(devices, mappings, rooms, read_state, *, outdoor_ent
                                  room_groups={room: rows for room, rows in (room_groups or {}).items() if room in probes and rows})
 
 
-def heating_recent_window(sources: HeatingHistorySources, cursor, end: datetime, *, room_count=None):
-    """Repair recent late data and catch up missed uploads in bounded windows."""
+def heating_recent_window(sources: HeatingHistorySources, cursor, end: datetime, *, room_count=None, most=24):
+    """Repair recent late data and catch up missed uploads in bounded windows.
+
+    ``room_count`` is how many rooms share the upload and ``most`` the longest
+    window in hours.
+    """
     start = _hour(end) - 2 * HOUR
     if isinstance(cursor, dict) and cursor.get("signature") == sources.signature:
         try:
@@ -200,7 +204,7 @@ def heating_recent_window(sources: HeatingHistorySources, cursor, end: datetime,
             start = min(start, _hour(accepted) - 2 * HOUR)
     start = max(start, _hour(end) - timedelta(days=400))
     # At least four hours allows forward progress beyond the two-hour overlap.
-    hours = max(4, min(24, 256 // max(1, 4 * (room_count or len(sources.bindings)))))
+    hours = max(4, min(most, 256 // max(1, 4 * (room_count or len(sources.bindings)))))
     return start, min(end, start + timedelta(hours=hours))
 
 

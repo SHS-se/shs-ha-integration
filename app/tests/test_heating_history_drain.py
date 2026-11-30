@@ -171,6 +171,22 @@ class HistoryDrainTests(unittest.IsolatedAsyncioTestCase):
         await self.drain.step()
         self.assertEqual(len(self.bodies),1)
 
+    async def test_a_room_that_is_behind_is_drained_without_waiting_and_others_do_not_make_it_wait(self):
+        """A room sending its history again from an earlier time is behind until it reaches the present."""
+        stored = await self.h._store.async_load()
+        for row in stored['heating_history_cursor']['rooms'].values():
+            row['before'] = (self.end - timedelta(days=400)).isoformat()
+        await self.h._store.async_save(stored)
+        self.assertFalse(self.drain.pending(stored, self.end), 'every room has reached the present')
+        # The newest two hours are captured again at every step: a room there is not behind.
+        stored['heating_history_cursor']['rooms']['room_a']['accepted_until'] = (self.end - timedelta(hours=2)).isoformat()
+        self.assertFalse(self.drain.pending(stored, self.end))
+        stored['heating_history_cursor']['rooms']['room_a']['accepted_until'] = (self.end - timedelta(days=60)).isoformat()
+        self.assertTrue(self.drain.pending(stored, self.end))
+        # A cursor without the time, written by an older app, is as it was.
+        del stored['heating_history_cursor']['rooms']['room_a']['accepted_until']
+        self.assertFalse(self.drain.pending(stored, self.end))
+
     async def test_probe_repair_requires_its_own_receipt_and_survives_restart(self):
         start = (self.end - timedelta(days=3)).isoformat()
         finish = (self.end - timedelta(days=3) + timedelta(hours=4)).isoformat()

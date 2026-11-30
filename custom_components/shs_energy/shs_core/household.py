@@ -1881,32 +1881,72 @@ class Household:
         # From when the rooms' thermometers differ from those the cursor was
         # written for: unset while no room says, None when from the beginning.
         thermometers_differ = ...
+        never = datetime.max.replace(tzinfo=timezone.utc)
+        # The rooms that send their own history again from a change of their
+        # own thermometers.
+        resent_rooms = set()
+
+        def own_change(room_cursor, room):
+            """From when one room's own thermometers differ from those a cursor was written for.
+
+            ``never`` when they do not, None when from the beginning or unknown.
+            """
+            before, earlier = room_cursor.get("thermometers"), room_cursor.get("further", {})
+            if not isinstance(before, dict) or not isinstance(earlier, dict) or room not in before or room not in dated:
+                return None
+            own = room_thermometers_changed_from({room: before[room]}, {room: dated[room]})
+            # A cursor written before rooms had further thermometers had none.
+            regrouped = further_changed_from({room: earlier.get(room, [])}, {room: grouped.get(room, [])})
+            return None if own is None or regrouped is None else min(own, regrouped)
+
+        prepared = []
         for binding in sources.bindings:
             room_sources = sources.for_room(binding)
             room_cursor = previous.get(binding.room_key)
-            # Only the rooms' thermometers changed since this cursor: nothing
-            # before the change differs, so the history already sent stands
-            # and sending resumes from the change. Anything else that differs
-            # sends the retained history again, as before.
+            # Only the rooms' thermometers changed since this cursor. A room
+            # whose own thermometers changed sends its history again from the
+            # change, and nothing before it. Every other room goes on from
+            # where it was: what a room sent of the house around it is not
+            # sent again because a thermometer elsewhere changed. Anything
+            # else that differs sends the retained history again, as before.
             if (isinstance(room_cursor, dict) and room_cursor.get("signature") != room_sources.signature
                     and room_cursor.get("steady") == room_sources.steady_signature and "thermometers" in room_cursor):
                 differs = room_thermometers_changed_from(room_cursor["thermometers"], dated)
-                # A cursor written before rooms had further thermometers had none.
                 regrouped = further_changed_from(room_cursor.get("further", {}), grouped)
                 differs = None if differs is None or regrouped is None else min(differs, regrouped)
                 thermometers_differ = (differs if thermometers_differ is ... else
                     None if differs is None or thermometers_differ is None else min(thermometers_differ, differs))
-                if differs is not None:
+                own = own_change(room_cursor, binding.room_key)
+                if own is not None:
                     resumed = dict(room_cursor, signature=room_sources.signature)
                     try:
                         accepted = datetime.fromisoformat(str(room_cursor.get("accepted_until"))).astimezone(timezone.utc)
-                        resumed["accepted_until"] = min(accepted, differs).isoformat()
+                        resumed["accepted_until"] = min(accepted, own).isoformat()
                     except (ValueError, TypeError, OverflowError):
                         resumed = None
                     if resumed is not None:
                         room_cursor = resumed
-            recent_start, recent_end = heating_recent_window(
-                room_sources, room_cursor, end, room_count=len(sources.bindings))
+                        if own != never:
+                            resent_rooms.add(binding.room_key)
+            prepared.append((binding, room_sources, room_cursor))
+
+        def behind(room_sources, room_cursor):
+            """Whether a room has earlier readings to send before it reaches the present."""
+            if not isinstance(room_cursor, dict) or room_cursor.get("signature") != room_sources.signature:
+                return False
+            try:
+                accepted = datetime.fromisoformat(str(room_cursor.get("accepted_until"))).astimezone(timezone.utc)
+            except (ValueError, TypeError):
+                return False
+            return accepted < end - timedelta(hours=3)
+
+        # A room catching up shares each upload with the others that are, not
+        # with every room of the home: one room alone moves in longer steps.
+        catching_up = sum(1 for _, room_sources, room_cursor in prepared if behind(room_sources, room_cursor))
+        for binding, room_sources, room_cursor in prepared:
+            recent_start, recent_end = (heating_recent_window(room_sources, room_cursor, end, room_count=catching_up, most=12)
+                if behind(room_sources, room_cursor) else heating_recent_window(
+                room_sources, room_cursor, end, room_count=len(sources.bindings)))
             windows.setdefault((recent_start, recent_end), []).append(binding)
             next_cursor = {"source_key": binding.source_key, "signature": room_sources.signature,
                            "steady": room_sources.steady_signature, "thermometers": dated, "further": grouped,
@@ -1940,16 +1980,39 @@ class Household:
             topology_available = True
             parts = {entity: sha256(json.dumps(facts, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
                      for entity, facts in topology.items()}
-            if previous and signature != evidence.get("topology_signature"):
+            # From when each room's own thermometers differ from those the
+            # home's thermometer readings were last sent for (None: from the
+            # beginning). Kept with those readings and not with a room's own
+            # cursor, so a room whose sending is held up cannot ask again.
+            recorded = evidence.get("timelines")
+            changed_rooms = {}
+            if isinstance(recorded, dict):
+                seen = recorded.get("thermometers"), recorded.get("further")
+                for room in {*dated, *grouped, *(part for listed in seen if isinstance(listed, dict) for part in listed)}:
+                    at = own_change(recorded, room)
+                    if at != never:
+                        changed_rooms[room] = at
+            evidence["timelines"] = {"thermometers": dated, "further": grouped}
+            # A room that sends its own history again from the change sends the
+            # home's thermometer readings for that time with it. A room with a
+            # thermometer and no heater sends no history of its own, so a
+            # change there has those readings read again for the home.
+            uncovered = {room: at for room, at in changed_rooms.items() if room not in resent_rooms}
+            same_roster = signature == evidence.get("topology_signature")
+            if previous and (not same_roster or uncovered):
                 whole = end.replace(minute=0, second=0, microsecond=0)
                 repair_from = whole - timedelta(days=400)
                 known = evidence.get("topology_parts")
+                if same_roster:
+                    if all(at is not None for at in uncovered.values()):
+                        repair_from = max(repair_from, min(whole, min(uncovered.values()).replace(minute=0, second=0, microsecond=0)))
                 # A thermometer that joined or left a room at a known time, with
                 # every other sensor as it was, changes no evidence before then.
-                if (thermometers_differ is not None and isinstance(known, dict)
+                elif (thermometers_differ is not None and isinstance(known, dict)
                         and all(parts[entity] == known[entity] for entity in parts.keys() & known.keys())):
                     repair_from = max(repair_from, min(whole, thermometers_differ.replace(minute=0, second=0, microsecond=0)))
-                if repair_from < whole:
+                covered = bool(changed_rooms) and not uncovered
+                if repair_from < whole and not covered:
                     queue_probe_repair(evidence, repair_from.isoformat(), whole.isoformat())
             evidence["topology_signature"] = signature
             evidence["topology_parts"] = parts
