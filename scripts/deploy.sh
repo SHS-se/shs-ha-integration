@@ -8,7 +8,7 @@
 # Two things are versioned and published separately, and either may be new:
 #
 #   integration  custom_components/shs_energy/manifest.json  Beta workflow, a
-#                GitHub release that HACS downloads; Home Assistant restarts
+#                GitHub release that Marketplace downloads; Home Assistant restarts
 #   app          web/package.json and apps/shs_energy/config.yaml  SHS app
 #                workflow, a container image that the Supervisor updates to
 #
@@ -21,10 +21,13 @@
 # are skipped, so a run that stopped part-way picks up where it left off.
 #
 # Home Assistant is reached as root over the Home Assistant OS host's SSH on
-# port 22222, which the HassOS SSH port 22222 Configurator add-on sets up. The
-# Home Assistant steps run inside the Advanced SSH & Web Terminal add-on's
-# container, whose Supervisor token authorizes them, so no Home Assistant
-# credentials are needed. HA_HOST and HA_PORT override the destination,
+# port 22222, which the HassOS SSH port 22222 Configurator add-on sets up.
+# Marketplace operations run inside Home Assistant's container, using HA_TOKEN,
+# a long-lived token for an administrator who accepted Settings > Marketplace's
+# first-run warning. Acceptance is per user; the SSH app's Supervisor account
+# cannot use a human user's acceptance. Restarts and app updates run inside the
+# Advanced SSH & Web Terminal app, using its Supervisor token.
+# HA_HOST and HA_PORT override the destination,
 # 192.168.10.20 on port 22222.
 
 set -euo pipefail
@@ -32,7 +35,6 @@ set -euo pipefail
 manifest="custom_components/shs_energy/manifest.json"
 app_manifest="web/package.json"
 domain="shs_energy"
-update_entity="update.smart_home_solutions_energy_update"
 app_slug="shs_energy"
 app_image="shs-se/shs-energy-app"
 # What starts each workflow, as its own `paths` filter lists them.
@@ -47,6 +49,17 @@ ssh_options=(-p "$ha_port" -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveI
 step() { printf '\n==> %s\n' "$*"; }
 fail() { printf 'error: %s\n' "$*" >&2; exit 1; }
 published() { gh release view "$1" >/dev/null 2>&1; }
+
+marketplace() {
+  local command
+  # SSH executes through the host's POSIX shell. Quote code and arguments for
+  # that shell; send the credential only on stdin, never in the command line.
+  command="$(jq -rn --arg code "$marketplace_client" --arg mode "$1" \
+    --arg version "$version" --arg domain "$domain" \
+    '["docker", "exec", "-i", "homeassistant", "python", "-c", $code, $mode, $version, $domain] | @sh')"
+  # shellcheck disable=SC2029 # jq @sh quoted the remote command above.
+  printf '%s' "$HA_TOKEN" | ssh "${ssh_options[@]}" "root@$ha_host" "$command"
+}
 
 # The app image is public, so the registry answers an anonymous pull token.
 app_published() {
@@ -92,38 +105,14 @@ supervisor_api() {
   curl "${args[@]}" "http://supervisor/$path"
 }
 
-install_on_home_assistant() {
-  local version="$1" update_entity="$2" domain="$3"
-  local config entity installed request check response started entries attempt
-  local restart=true
+restart_and_check_home_assistant() {
+  local version="$1" domain="$2" restart="$3"
+  local config check response started entries attempt
 
   config="$(supervisor_api GET core/api/config)" || fail "Home Assistant's API did not answer"
   jq -r '"Home Assistant \(.version) is \(.state | ascii_downcase)."' <<<"$config"
   [[ "$(jq -r .state <<<"$config")" == RUNNING ]] \
     || fail "wait for Home Assistant to finish starting, then run this again"
-
-  step "Downloading $version through HACS"
-  entity="$(supervisor_api GET "core/api/states/$update_entity")" \
-    || fail "could not read $update_entity; is the integration installed through HACS?"
-  installed="$(jq -r '.attributes.installed_version // empty' <<<"$entity")"
-  if [[ "$installed" == "$version" ]]; then
-    echo "$version is already downloaded."
-    # HACS flags every download as needing a restart until Home Assistant restarts.
-    [[ "$(jq -r '.attributes.release_summary // empty' <<<"$entity")" == *Restart* ]] || restart=false
-  else
-    echo "Replacing ${installed:-nothing} with $version."
-    # Naming the version works whether or not HACS shows betas, and before HACS
-    # has noticed the release.
-    request="$(jq -cn --arg entity_id "$update_entity" --arg version "$version" \
-      '{entity_id: $entity_id, version: $version}')"
-    if ! supervisor_api POST core/api/services/update/install "$request" >/dev/null; then
-      # A failed service call is a bare 500; the reason is only in the log.
-      supervisor_api GET core/logs/latest | tail -n 25 >&2 || true
-      fail "HACS could not download $version; the end of the log is above"
-    fi
-    installed="$(supervisor_api GET "core/api/states/$update_entity" | jq -r '.attributes.installed_version // empty')"
-    [[ "$installed" == "$version" ]] || fail "HACS reports ${installed:-nothing} after downloading $version"
-  fi
 
   step "Restarting Home Assistant"
   if [[ "$restart" == false ]]; then
@@ -212,20 +201,27 @@ for tool in gh jq curl; do
   command -v "$tool" >/dev/null || fail "$tool is required: brew install $tool"
 done
 
-step "Pushing main"
+step "Checking deployment"
 [[ "$(git symbolic-ref --quiet --short HEAD || true)" == main ]] \
   || fail "check out main: the workflows only publish from main"
-[[ -z "$(git status --porcelain -- custom_components app web apps)" ]] \
-  || fail "the integration or the app has uncommitted changes; commit them with the version bump first"
-git fetch --quiet origin main
-git merge-base --is-ancestor origin/main HEAD \
-  || fail "origin/main has commits that main lacks; run git pull --rebase first"
+[[ -z "$(git status --porcelain -- custom_components app web apps scripts/deploy.sh scripts/deploy-marketplace.py)" ]] \
+  || fail "deployment sources have uncommitted changes; commit them first, with version bumps for changed runtime code"
 
 version="$(git show "HEAD:$manifest" | jq -r .version)"
 app_version="$(git show "HEAD:$app_manifest" | jq -r .version)"
 [[ "$(git show HEAD:apps/shs_energy/config.yaml | sed -n 's/^version: *//p')" == "$app_version" ]] \
   || fail "apps/shs_energy/config.yaml and $app_manifest name different app versions"
 sha="$(git rev-parse HEAD)"
+marketplace_client="$(git show HEAD:scripts/deploy-marketplace.py)"
+[[ -n "${HA_TOKEN:-}" ]] \
+  || fail "set HA_TOKEN to a long-lived Home Assistant administrator token; that user must accept the warning in Settings > Marketplace"
+step "Checking Marketplace access at $ha_host"
+marketplace check >/dev/null || fail "Marketplace preflight failed; nothing was pushed or installed"
+
+step "Pushing main"
+git fetch --quiet origin main
+git merge-base --is-ancestor origin/main HEAD \
+  || fail "origin/main has commits that main lacks; run git pull --rebase first"
 changed="$(git diff --name-only origin/main HEAD)"
 changes() { grep -qE "$1" <<<"$changed"; }
 
@@ -272,14 +268,18 @@ else
   app_published "$app_version" || fail "the SHS app workflow finished without publishing $app_version"
 fi
 
+step "Downloading $version through Marketplace"
+download="$(marketplace install)" || fail "Marketplace could not install $version; Home Assistant was not restarted"
+restart="$(jq -er '.restart_required | tostring' <<<"$download")"
+
 step "Connecting to Home Assistant at root@$ha_host:$ha_port"
 remote="set -euo pipefail
-$(declare -f step fail supervisor_api install_on_home_assistant update_app_on_home_assistant)
-install_on_home_assistant \"\$1\" \"\$2\" \"\$3\"
+$(declare -f step fail supervisor_api restart_and_check_home_assistant update_app_on_home_assistant)
+restart_and_check_home_assistant \"\$1\" \"\$2\" \"\$3\"
 update_app_on_home_assistant \"\$4\" \"\$5\""
 status=0
 ssh "${ssh_options[@]}" "root@$ha_host" \
-  docker exec -i "$api_container" bash -s -- "$version" "$update_entity" "$domain" "$app_version" "$app_slug" \
+  docker exec -i "$api_container" bash -s -- "$version" "$domain" "$restart" "$app_version" "$app_slug" \
   <<<"$remote" || status=$?
 if (( status == 255 )); then
   fail "could not SSH to root@$ha_host on port $ha_port, the host login that the HassOS SSH port 22222 Configurator add-on sets up"
