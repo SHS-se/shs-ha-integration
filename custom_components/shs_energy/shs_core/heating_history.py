@@ -419,7 +419,10 @@ def _mode(binding: HeatingRoomBinding, starts: Sequence[datetime], cooling):
     return False if all(value is not None for value in observed) else None
 
 
-GROUP_LEARNING_DAYS = (7, 60)
+# How far back a room's group looks for the hours it learns from: the week
+# before, and when that holds too little, the three months before. A sensor
+# with a flat battery is easily left for two months.
+GROUP_LEARNING_DAYS = (7, 90)
 # How many windows' earlier hours are kept: the newest window of each kind of
 # capture, with room for a home whose rooms' thermometers changed at different times.
 GROUP_MEMORY_WINDOWS = 8
