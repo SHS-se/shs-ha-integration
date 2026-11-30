@@ -1,4 +1,5 @@
 """Synthetic rooms and sensors: one room temperature from a group of thermometers."""
+from copy import copy
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from math import pi, sin
@@ -313,6 +314,27 @@ class RoomThermometerGroupCaptureTests(unittest.IsolatedAsyncioTestCase):
         looks = [entities for entities, period, kinds in recorder.reads if period == "hour" and entities == {OWN, COARSE}]
         self.assertEqual(len(looks), 2)
 
+    async def test_the_hours_before_a_window_are_read_once_while_that_window_is_captured_again(self):
+        own = Sensor()
+        coarse = Sensor(offset=-0.4, step=1.0, heartbeat=60, resolution=0.0625, phase=7)
+        recorder = recorded({OWN: own, COARSE: coarse})
+        household = owner(recorder)
+        memory = {}
+
+        async def once():
+            return await household.capture_heating_history(
+                read_energy=household._statistics_changes, bindings=[binding()],
+                device_statistics={"heater": "sensor.energy_a"}, room_air_probes=PROBES, outdoor_entity="sensor.outdoors",
+                start=WINDOW, end=END, room_groups={"room_a": [Member(COARSE, BEGIN)]}, group_steps=STEPS, group_memory=memory)
+        looks = lambda: [entities for entities, period, _ in recorder.reads if period == "hour" and entities == {OWN, COARSE}]
+        first = await once()
+        self.assertEqual(len(looks()), 1)
+        again = await once()
+        self.assertEqual(len(looks()), 1, "the same window does not read its earlier hours again")
+        self.assertEqual(again.observations, first.observations)
+        self.assertEqual(again.room_groups, first.room_groups)
+        self.assertEqual(len(memory), 1)
+
     async def test_when_the_groups_earlier_hours_cannot_be_read_the_room_is_captured_from_its_own_sensor(self):
         sensors = {OWN: Sensor(), FINE: Sensor(offset=0.9, phase=11)}
         recorder = recorded(sensors)
@@ -404,6 +426,67 @@ class RoomThermometerGroupExchangeTests(unittest.IsolatedAsyncioTestCase):
         rig.household.capture_heating_history = AsyncMock(return_value=SimpleNamespace(observations=[], probe_observations=[], diagnostics={}))
         await rig.household._heating_history_upload(rig.options, devices, now + timedelta(hours=1), None, lineage={"revision": "synthetic", "assignments": []})
         self.assertEqual(rig.household.room_thermometer_group_status, {})
+
+
+class RoomThermometerGroupAppCaptureTests(unittest.IsolatedAsyncioTestCase):
+    """The app captures history through a shallow copy of the household with another store."""
+
+    async def test_what_a_copy_of_the_household_finds_is_the_households_own(self):
+        devices, mappings, rooms = source_fixture()
+        now = BEGIN + timedelta(days=30)
+        more = rt.further_added({}, "room_a", COARSE, now=now - timedelta(days=3))
+        rig = Rig(options={"rooms": rooms, "device_control_mappings": mappings})
+        rig.household.ports = replace(rig.household.ports, room_thermometer_groups=lambda: more, area_names=lambda: {"room_a": "Bedroom"})
+        status = {"at": now.isoformat(), "value": 19.0, "reason": None,
+                  "sources": {OWN: {"state": "stuck", "step_c": 0.5}, COARSE: {"state": "standing_in", "step_c": 1.0}}}
+        rig.history.states = AsyncMock(return_value={})
+        lineage = {"revision": "synthetic", "assignments": []}
+        capture = copy(rig.household)
+        capture.capture_heating_history = AsyncMock(return_value=SimpleNamespace(observations=[], probe_observations=[],
+            diagnostics={}, room_groups={"room_a": status}))
+        await capture._heating_history_upload(rig.options, devices, now, None, lineage=lineage)
+        self.assertEqual(rig.household.room_thermometer_group_status, {"room_a": status})
+        self.assertTrue(any(item["title"].endswith("temperature has stopped changing") for item in rig.household.attention_items))
+
+    async def test_a_sources_step_is_measured_in_the_background_once_a_day_and_no_capture_waits_for_it(self):
+        devices, mappings, rooms = source_fixture()
+        now = BEGIN + timedelta(days=30)
+        more = rt.further_added({}, "room_a", COARSE, now=now - timedelta(days=3))
+        rig = Rig(options={"rooms": rooms, "device_control_mappings": mappings})
+        rig.household.ports = replace(rig.household.ports, room_thermometer_groups=lambda: more)
+        rig.household.capture_heating_history = AsyncMock(return_value=SimpleNamespace(observations=[], probe_observations=[], diagnostics={}))
+        coarse = [value for value in Sensor(step=1.0, heartbeat=60, resolution=0.0625).held(4 * 1440) if value is not None]
+        reports = [(BEGIN + timedelta(minutes=index), str(value), None) for index, value in enumerate(coarse) if not index or value != coarse[index - 1]]
+        rig.history.states = AsyncMock(return_value={COARSE: reports, OWN: [(BEGIN, "unavailable", None)]})
+        lineage = {"revision": "synthetic", "assignments": []}
+
+        async def upload(at):
+            await copy(rig.household)._heating_history_upload(rig.options, devices, at, None, lineage=lineage)
+            return rig.household.capture_heating_history.call_args.kwargs["group_steps"]
+        # No capture reads a week of raw reports itself: the first has no steps, and asks for them.
+        self.assertEqual(await upload(now), {})
+        rig.history.states.assert_not_awaited()
+        self.assertEqual(rig.spawned.count("shs_room_thermometer_steps"), 1)
+        # A minute later the measurement is still under way and is not asked for again.
+        self.assertEqual(await upload(now + timedelta(minutes=1)), {})
+        self.assertEqual(rig.spawned.count("shs_room_thermometer_steps"), 1)
+        await rig.household._measure_room_thermometer_steps([COARSE, OWN], now)
+        rig.history.states.assert_awaited_once()
+        steps = await upload(now + timedelta(minutes=2))
+        self.assertAlmostEqual(steps[COARSE], 1.0, delta=0.07)
+        self.assertNotIn(OWN, steps, "a source with too few reports has no step")
+        self.assertEqual(rig.spawned.count("shs_room_thermometer_steps"), 1, "measured today, so not again today")
+        await upload(now + timedelta(days=1, minutes=5))
+        self.assertEqual(rig.spawned.count("shs_room_thermometer_steps"), 2)
+        # A failed read keeps the step it had and is tried again in a quarter of an hour, not at every capture.
+        rig.history.states = AsyncMock(side_effect=HouseholdReadError("synthetic failure"))
+        await rig.household._measure_room_thermometer_steps([COARSE, OWN], now + timedelta(days=1, minutes=5))
+        self.assertAlmostEqual((await upload(now + timedelta(days=1, minutes=10)))[COARSE], 1.0, delta=0.07)
+        self.assertEqual(rig.spawned.count("shs_room_thermometer_steps"), 2)
+        await upload(now + timedelta(days=1, minutes=21))
+        self.assertEqual(rig.spawned.count("shs_room_thermometer_steps"), 3)
+        # Nothing of this is written to the household's stored record.
+        self.assertNotIn("room_thermometer_steps", await rig.household._store.async_load() or {})
 
 
 class FurtherThermometerListTests(unittest.TestCase):

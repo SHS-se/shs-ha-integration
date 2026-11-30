@@ -327,7 +327,16 @@ class Household:
         self._flat_room_temperatures: dict[str, float] = {}
         # Per room with further thermometers: what its latest captured interval
         # was formed from (heating_history._group_status).
+        # These three are changed in place, never replaced: the app captures
+        # history through a shallow copy of this object, and what that copy
+        # learns has to be this object's too.
         self.room_thermometer_group_status: dict[str, dict] = {}
+        # Each group source's measured step and when it was measured, and the
+        # marker that a measurement is under way.
+        self._room_thermometer_step_record: dict[str, dict] = {}
+        self._room_thermometer_step_reads: dict[str, datetime] = {}
+        # The hours a room's group last learned from, per window.
+        self._room_group_memory: dict = {}
         self.connection_health = ConnectionHealth(connection_store, ports.publish)
         client.connection_progress = self.connection_health.progress
         self.device_control_mapping_gaps: list[str] = []
@@ -1712,40 +1721,46 @@ class Household:
             _LOGGER.warning("Room thermometer groups unavailable: %s", error)
             return {}
 
-    async def _room_thermometer_steps(self, stored, entities, end) -> dict:
-        """Each group source's step, measured from a week of its raw reports at most once a day.
+    def _room_thermometer_steps(self, entities, end) -> dict:
+        """Each group source's step as last measured. Never waits for a measurement.
 
         The step shows only in raw reports, which the Recorder keeps for days,
-        not in its statistics. The last measured step is kept, so a source
-        whose reports cannot be read today is what it was yesterday.
+        not in its statistics, and reading a week of them is slow. So it is
+        measured in the background, at most once a day per source, and a
+        capture uses what is known: a source whose step is not known yet
+        stands by instead of measuring.
         """
-        kept = stored.get("room_thermometer_steps")
-        kept = {entity: dict(row) for entity, row in kept.items() if entity in entities and isinstance(row, dict)} \
-            if isinstance(kept, dict) else {}
-        due = set()
-        for entity in entities:
+        kept = self._room_thermometer_step_record
+        for entity in [entity for entity in kept if entity not in entities]:
+            del kept[entity]
+        due = sorted(entity for entity in entities
+                     if entity not in kept or not timedelta(0) <= end - kept[entity]["at"] < timedelta(days=1))
+        started = self._room_thermometer_step_reads.get("started")
+        # One measurement at a time; one that never reported back is given up on after ten minutes.
+        if due and (started is None or not timedelta(0) <= end - started < timedelta(minutes=10)):
+            self._room_thermometer_step_reads["started"] = end
+            self.ports.spawn(self._measure_room_thermometer_steps(due, end), "shs_room_thermometer_steps")
+        return {entity: row["step_c"] for entity, row in kept.items() if type(row.get("step_c")) in (int, float)}
+
+    async def _measure_room_thermometer_steps(self, entities, end) -> None:
+        kept = self._room_thermometer_step_record
+        try:
             try:
-                measured = datetime.fromisoformat(kept[entity]["at"])
-            except (KeyError, TypeError, ValueError):
-                due.add(entity)
-            else:
-                if end - measured >= timedelta(days=1) or measured > end:
-                    due.add(entity)
-        if due:
-            try:
-                async with asyncio.timeout(10):
-                    history = await self.ports.history.states(end - timedelta(days=7), end, sorted(due), with_attributes=False)
+                async with asyncio.timeout(60):
+                    history = await self.ports.history.states(end - timedelta(days=7), end, entities, with_attributes=False)
             except (HouseholdReadError, TimeoutError) as error:
                 _LOGGER.debug("Room thermometer reports unavailable: %s", error)
-            else:
-                for entity in due:
-                    step = report_step([numeric_value(state) for _, state, _ in sorted(
-                        history.get(entity, ()), key=lambda row: row[0])])
-                    kept[entity] = {"at": end.isoformat(),
-                                    "step_c": step if step is not None else (kept.get(entity) or {}).get("step_c")}
-        if kept or "room_thermometer_steps" in stored:
-            stored["room_thermometer_steps"] = kept
-        return {entity: row["step_c"] for entity, row in kept.items() if type(row.get("step_c")) in (int, float)}
+                history = None
+            for entity in entities:
+                known = (kept.get(entity) or {}).get("step_c")
+                if history is None:
+                    # Asked again in a quarter of an hour, not at every capture.
+                    kept[entity] = {"at": end - timedelta(days=1) + timedelta(minutes=15), "step_c": known}
+                    continue
+                step = report_step([numeric_value(state) for _, state, _ in sorted(history.get(entity, ()), key=lambda row: row[0])])
+                kept[entity] = {"at": end, "step_c": step if step is not None else known}
+        finally:
+            self._room_thermometer_step_reads.pop("started", None)
 
     @property
     def room_observations_supported(self) -> bool:
@@ -1808,7 +1823,7 @@ class Household:
         room_air_probes: dict[str, str], outdoor_entity: str | None,
         start: datetime, end: datetime,
         read_energy, probe_topology=None, peak_statistics=None, probe_keys=None,
-        room_groups=None, group_steps=None, reference_since=None,
+        room_groups=None, group_steps=None, reference_since=None, group_memory=None,
     ) -> HeatingHistoryCapture:
         """Native learning evidence, using the normal counter settlement owner."""
         return await capture_heating_history(
@@ -1817,6 +1832,7 @@ class Household:
             room_air_probes=room_air_probes, outdoor_entity=outdoor_entity,
             start=start, end=end, probe_topology=probe_topology, peak_statistics=peak_statistics,
             probe_keys=probe_keys, room_groups=room_groups, group_steps=group_steps, reference_since=reference_since,
+            group_memory=group_memory,
         )
 
     async def _heating_history_upload(self, options, devices, end, cursor, *, include_history=True, lineage=None, stored=None):
@@ -1854,7 +1870,7 @@ class Household:
             sources = replace(sources, peak_device_keys=())
         ledger = stored["counter_peak_evidence"] = validate_counter_evidence(stored.get("counter_peak_evidence"))
         sources = await prepare_heating_counter_evidence(self.ports.history, sources, lineage, ledger, end)
-        group_steps = await self._room_thermometer_steps(stored, {member.entity_id for listed in members.values()
+        group_steps = self._room_thermometer_steps({member.entity_id for listed in members.values()
             for member in listed} | {sources.room_air_probes[room] for room in members}, end) if members else {}
         # Durable evidence must precede derived observations, including a
         # partial successful refresh followed by an unavailable source.
@@ -1983,6 +1999,7 @@ class Household:
                     for binding in bindings for key in binding.device_keys if key in resolved.device_statistics},
                 room_air_probes=resolved.room_air_probes, outdoor_entity=resolved.outdoor_entity,
                 probe_keys=resolved.probe_keys, room_groups=members, group_steps=group_steps,
+                group_memory=self._room_group_memory,
                 reference_since={room: serving_since(room, resolved.room_air_probes[room], segment.start)
                                  for room in members if room in resolved.room_air_probes},
                 start=segment.start, end=segment.end, probe_topology=topology, read_energy=reader.changes,
@@ -2005,7 +2022,8 @@ class Household:
                   for room, status in statuses.items()}
         latest = {**{room: status for room, status in self.room_thermometer_group_status.items() if room in members}, **latest}
         if latest != self.room_thermometer_group_status:
-            self.room_thermometer_group_status = latest
+            self.room_thermometer_group_status.clear()
+            self.room_thermometer_group_status.update(latest)
             self.ports.publish()
         return list(rows.values()), list(probe_rows.values()), pending
 

@@ -420,6 +420,9 @@ def _mode(binding: HeatingRoomBinding, starts: Sequence[datetime], cooling):
 
 
 GROUP_LEARNING_DAYS = (7, 60)
+# How many windows' earlier hours are kept: the newest window of each kind of
+# capture, with room for a home whose rooms' thermometers changed at different times.
+GROUP_MEMORY_WINDOWS = 8
 
 
 def _native_hours(rows, start: datetime, end: datetime):
@@ -461,6 +464,7 @@ async def capture_heating_history(
     room_groups: Mapping[str, Sequence[Member]] | None = None,
     group_steps: Mapping[str, float] | None = None,
     reference_since: Mapping[str, datetime | None] | None = None,
+    group_memory: dict | None = None,
 ) -> HeatingHistoryCapture:
     """Capture a caller-bounded window without changing planning or raw actuals.
 
@@ -547,13 +551,22 @@ async def capture_heating_history(
         entities = group_entities | {room_air_probes[room] for room in groups}
         for days in GROUP_LEARNING_DAYS:
             first = day - timedelta(days=days)
-            try:
-                rows = await history.statistics(first, start, entities, "hour", {"temperature": "°C"}, {"mean", "min", "max"})
-            except HouseholdReadError:
-                group_failures += 1
-                groups = {}
-                break
-            earlier = {entity: _native_hours(values, first, start) for entity, values in rows.items()}
+            # The same window is captured again and again while it is the
+            # newest, and the hours before it do not change: read them once.
+            remembered = (tuple(sorted(entities)), first, start)
+            earlier = (group_memory or {}).get(remembered)
+            if earlier is None:
+                try:
+                    rows = await history.statistics(first, start, entities, "hour", {"temperature": "°C"}, {"mean", "min", "max"})
+                except HouseholdReadError:
+                    group_failures += 1
+                    groups = {}
+                    break
+                earlier = {entity: _native_hours(values, first, start) for entity, values in rows.items()}
+                if group_memory is not None:
+                    while len(group_memory) >= GROUP_MEMORY_WINDOWS:
+                        del group_memory[next(iter(group_memory))]
+                    group_memory[remembered] = earlier
             resolved, wanting = {}, False
             for room, members in groups.items():
                 reference, since = room_air_probes[room], (reference_since or {}).get(room)
