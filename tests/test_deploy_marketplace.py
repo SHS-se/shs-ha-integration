@@ -5,7 +5,7 @@ import shlex
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -23,6 +23,23 @@ def repository(version="old", status="installed"):
 
 
 class MarketplaceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_user_token_authenticates_directly_with_core(self):
+        socket = AsyncMock()
+        socket.receive_json.side_effect = [{"type": "auth_required"}, {"type": "auth_ok"}]
+        session = MagicMock()
+        session.ws_connect.return_value.__aenter__.return_value = socket
+        result = {"installed_version": "new-beta", "restart_required": False}
+        with patch.object(deploy.aiohttp, "ClientSession") as factory, patch.object(
+            deploy.Marketplace, "deploy", new_callable=AsyncMock, return_value=result
+        ) as install:
+            factory.return_value.__aenter__.return_value = session
+            self.assertEqual(await deploy.run("check", "new-beta", "shs_energy", "user-token"), result)
+        # Supervisor's proxy accepts app tokens only. A user's long-lived token
+        # must reach Core's authentication endpoint without that proxy.
+        session.ws_connect.assert_called_once_with("http://127.0.0.1:8123/api/websocket", max_msg_size=0)
+        socket.send_json.assert_awaited_once_with({"type": "auth", "access_token": "user-token"})
+        install.assert_awaited_once_with("check", "new-beta", "shs_energy")
+
     def client(self, *, installed="old", status="installed", warning=True, after=None, **info):
         client = deploy.Marketplace(None)
         listing = [repository(installed, status)]

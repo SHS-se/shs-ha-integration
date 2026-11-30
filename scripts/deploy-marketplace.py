@@ -79,10 +79,11 @@ class Marketplace:
 
 async def run(mode, version, domain, token):
     async with aiohttp.ClientSession() as session:
-        # The Supervisor proxies the socket; HA authenticates the user's token.
+        # Connect inside Core's container so Core authenticates the user's token.
+        # Supervisor's WebSocket proxy accepts app tokens only.
         # Repository lists can exceed aiohttp's default 4 MiB message limit.
         async with session.ws_connect(
-            "http://supervisor/core/websocket", max_msg_size=0
+            "http://127.0.0.1:8123/api/websocket", max_msg_size=0
         ) as socket:
             if (await socket.receive_json()).get("type") != "auth_required":
                 raise DeployError("Home Assistant did not request authentication")
