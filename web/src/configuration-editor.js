@@ -889,6 +889,15 @@ class ShsEnergyConfigPanel extends HTMLElement {
       this._render();
       this.shadowRoot.querySelector(".workspace-detail h2")?.focus();
     }
+    else if (action === "open-room-group") {
+      this._doorwayForm = null;
+      this._selectedRoom = button.dataset.roomKey;
+      this._tab = "rooms";
+      this._render();
+      const group = this.shadowRoot.querySelector(".thermometer-group");
+      group?.scrollIntoView({block: "center"});
+      (group?.querySelector("[data-group-thermometer]") || group?.querySelector("h4"))?.focus();
+    }
     else if (action === "save-room-probe") {
       void this._saveRoomProbe(button.dataset.roomKey);
     }
@@ -1423,6 +1432,13 @@ class ShsEnergyConfigPanel extends HTMLElement {
         else {
           optional.push(`<button class="text" data-action="add-field" data-token="${this._escape(token)}">Add ${this._escape(field.label.toLowerCase())}</button>`);
         }
+        // A heated room's probe is edited here, so its further thermometers are
+        // reached from here too. They belong to the room and are kept with it.
+        if (scope === "mapping" && field.key === "temperature_entity_id" && populated) {
+          const device = (this._data.devices || []).find(item => item.key === deviceKey);
+          const room = device ? this._deviceRoom(device) : "";
+          if (room) optional.push(`<button class="text" data-action="open-room-group" data-room-key="${this._escape(room)}">Add another room thermometer</button>`);
+        }
       }
     }
     return `<div class="field-grid">${visible.join("")}</div>${optional.length ? `<details class="compact" data-open-key="optional:${this._escape(scope + deviceKey + fields[0]?.key)}"><summary>Add a setting</summary>${optional.join("")}</details>` : ""}`;
@@ -1835,7 +1851,7 @@ class ShsEnergyConfigPanel extends HTMLElement {
       : reading?.reason === "no_source" ? "None of the room's thermometers is giving a usable reading, so no temperature is recorded for the room." : "";
     const own = members.length && record?.own?.state ? this._groupSourceText(record.own, true) : "";
     return `<div class="thermometer-group" data-room-group="${this._escape(room)}">
-      <h4>More thermometers in this room</h4>
+      <h4 tabindex="-1">More thermometers in this room</h4>
       <p>Add any other temperature sensor that is in this room, such as the one in a smoke alarm. SHS checks the room's thermometers against each other: one that stops reporting is noticed and another takes over, and a reading that only one of them shows is left out. The room's temperature stays on the probe's scale. A sensor counts from when you add it. Set an earlier time only if it has been in this room since then.</p>
       ${trouble ? `<p role="status" data-group-trouble>${this._escape(trouble)}</p>` : ""}
       ${own ? `<p data-group-own>${this._escape(own)}</p>` : ""}

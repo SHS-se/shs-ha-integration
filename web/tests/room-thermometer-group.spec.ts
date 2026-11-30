@@ -106,3 +106,40 @@ test('says when none of a room\'s thermometers gives a usable reading', async ({
   await expect(group.getByText('Home Assistant has no other temperature sensor in this room.')).toHaveCount(0);
   await expect(group.getByText('Every other temperature sensor Home Assistant has in this room is already listed.')).toBeVisible();
 });
+
+test('a heater offers the room\'s further thermometers under Add a setting', async ({page}) => {
+  const probe = 'sensor.synthetic_guest_temperature';
+  const alarm = 'sensor.synthetic_guest_alarm_temperature';
+  const sensor = (entity_id: string, name: string) =>
+    ({entity_id, name, domain: 'sensor', area_id: 'guest_room', device_class: 'temperature', state_class: 'measurement', unit: '°C'});
+  const room = 'guest_room';
+  const heater = 'sensor.synthetic_guest_heater_energy';
+  const mapping = {room_area_id: room, control_type: 'setpoint', actuator_entity_ids: ['climate.synthetic_guest_heater'], temperature_entity_id: probe};
+  await page.route('**/api/configuration/get', async route => {
+    const base = await (await route.fetch()).json();
+    await route.fulfill({json: {...base, rooms: {[room]: 'Guest Room'},
+      devices: [{key: heater, name: 'Guest bedroom heater', statistic_id: heater, category: 'heating', control_type: 'setpoint',
+        load_type: 'fixed_full_load', room_name: 'Guest Room', included: true, planned: true, mapping_status: 'ready', mapping,
+        fields: [
+          {key: 'actuator_entity_ids', label: 'Control entity', kind: 'entities', required: true, domains: ['climate'], max_items: 1},
+          {key: 'temperature_entity_id', label: 'Room temperature', kind: 'entity', required: true, domains: ['sensor', 'climate']},
+          {key: 'setpoint_entity_id', label: 'Temperature target', kind: 'entity', domains: ['input_number']}],
+        meter_room: {meters: [heater], area_id: room, editable: false}}],
+      entities: [sensor(probe, 'Guest probe'), sensor(alarm, 'Guest smoke alarm')],
+      configuration: {...base.configuration, rooms: {[room]: {temperature_entity_id: probe}},
+        device_control_mappings: {[heater]: mapping}},
+      room_thermometers: {[room]: {entries: [{name: 'Guest probe', from: null, present: true}], moved_to: null, moved_at: null}}}});
+  });
+  await page.goto('./#settings');
+  const editor = page.locator('shs-configuration-editor');
+  await editor.getByRole('button', {name: 'Devices', exact: true}).click();
+  const card = editor.locator('details.device-card').filter({hasText: 'Guest bedroom heater'});
+  if (await card.getAttribute('open') === null) await card.locator('summary').first().click();
+  await card.locator('summary').filter({hasText: 'Add a setting'}).click();
+  await card.getByRole('button', {name: 'Add another room thermometer'}).click();
+  const group = editor.locator('.thermometer-group');
+  await expect(group.getByRole('heading', {name: 'More thermometers in this room'})).toBeVisible();
+  const picker = group.getByRole('combobox', {name: 'Add a thermometer'});
+  await expect(picker).toBeFocused();
+  await expect(picker.locator('option')).toHaveText(['Choose a sensor', 'Guest smoke alarm']);
+});
