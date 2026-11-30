@@ -1839,9 +1839,13 @@ class ShsEnergyConfigPanel extends HTMLElement {
     const record = this._data.room_thermometers?.[room];
     const members = record?.more || [];
     const taken = new Set([probe, ...members.map(member => member.entity_id)]);
+    // Not a device's own internal temperature, and not a second reading from the
+    // probe's own device: neither is another thermometer for the room.
+    const probeDevice = (this._data.entities || []).find(entity => entity.entity_id === probe)?.device_id;
     const choices = (this._data.entities || []).filter(entity => entity.area_id === room &&
       entity.domain === "sensor" && entity.device_class === "temperature" &&
-      entity.state_class === "measurement" && entity.unit === "°C" && !taken.has(entity.entity_id));
+      entity.state_class === "measurement" && entity.unit === "°C" && !taken.has(entity.entity_id) &&
+      !entity.diagnostic && !(probeDevice && entity.device_id === probeDevice));
     const draft = this._groupDraft?.room === room && choices.some(entity => entity.entity_id === this._groupDraft.source)
       ? this._groupDraft.source : "";
     const error = this._groupError?.room === room ? this._groupError.message : "";
@@ -1856,7 +1860,7 @@ class ShsEnergyConfigPanel extends HTMLElement {
       ${trouble ? `<p role="status" data-group-trouble>${this._escape(trouble)}</p>` : ""}
       ${own ? `<p data-group-own>${this._escape(own)}</p>` : ""}
       ${members.length ? `<ul>${members.map((member, index) => `<li>
-        <strong>${this._escape(member.name)}</strong>
+        <strong>${this._escape(member.name)}</strong> <span data-group-entity>${this._escape(member.entity_id)}</span>
         <span data-group-state>${this._escape(this._groupSourceText(member, false))}</span>
         <label>In this room since
           <input type="datetime-local" data-group-since="${index}" value="${this._escape(this._localInput(member.from))}"></label>
@@ -1866,10 +1870,10 @@ class ShsEnergyConfigPanel extends HTMLElement {
       ${choices.length ? `<div class="field"><label>Add a thermometer
         <select data-group-thermometer data-room-key="${this._escape(room)}" ${error ? 'aria-invalid="true" aria-describedby="room-group-error"' : ""}>
           <option value="">Choose a sensor</option>
-          ${choices.map(entity => `<option value="${this._escape(entity.entity_id)}" ${entity.entity_id === draft ? "selected" : ""}>${this._escape(entity.name)}</option>`).join("")}
+          ${choices.map(entity => `<option value="${this._escape(entity.entity_id)}" ${entity.entity_id === draft ? "selected" : ""}>${this._escape(entity.name)} · ${this._escape(entity.entity_id)}</option>`).join("")}
         </select></label></div>
         <button type="button" class="primary" data-action="add-room-group-thermometer" data-room-key="${this._escape(room)}" ${busy}>Add thermometer</button>`
-        : `<p>${members.length ? "Every other temperature sensor Home Assistant has in this room is already listed." : "Home Assistant has no other temperature sensor in this room."}</p>`}
+        : `<p>${members.length ? "Every other room thermometer Home Assistant has in this room is already listed." : "Home Assistant has no other thermometer in this room. A sensor on the same device as the probe, or a device's own internal temperature, does not count."}</p>`}
       ${error ? `<p id="room-group-error" role="alert">${this._escape(error)}</p>` : ""}
     </div>`;
   }

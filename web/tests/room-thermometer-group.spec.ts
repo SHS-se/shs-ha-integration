@@ -5,8 +5,8 @@ test('adds, redates and removes a further thermometer and says what each source 
   const probe = 'sensor.synthetic_hall_temperature';
   const alarm = 'sensor.synthetic_hall_alarm_temperature';
   const second = 'sensor.synthetic_hall_second_temperature';
-  const sensor = (entity_id: string, name: string, area_id = 'hall') =>
-    ({entity_id, name, domain: 'sensor', area_id, device_class: 'temperature', state_class: 'measurement', unit: '°C'});
+  const sensor = (entity_id: string, name: string, area_id = 'hall', more = {}) =>
+    ({entity_id, name, domain: 'sensor', area_id, device_class: 'temperature', state_class: 'measurement', unit: '°C', ...more});
   let data: Record<string, unknown>;
   const requests: Record<string, unknown>[] = [];
   let more: Record<string, unknown>[] = [];
@@ -16,7 +16,12 @@ test('adds, redates and removes a further thermometer and says what each source 
     if (!data) {
       const base = await (await route.fetch()).json();
       data = {...base, rooms: {hall: 'Hall', office: 'Office'}, devices: [],
-        entities: [sensor(probe, 'Hall probe'), sensor(alarm, 'Hall smoke alarm'), sensor(second, 'Hall second sensor'),
+        entities: [sensor(probe, 'Hall probe', 'hall', {device_id: 'device-probe'}),
+          sensor(alarm, 'Hall smoke alarm', 'hall', {device_id: 'device-alarm'}), sensor(second, 'Hall second sensor'),
+          // The probe's own chip temperature, under the probe's own name, and a plug's internal temperature.
+          sensor('sensor.synthetic_hall_device_temperature', 'Hall probe', 'hall', {device_id: 'device-probe', diagnostic: true}),
+          sensor('sensor.synthetic_hall_humidity_temperature', 'Hall probe', 'hall', {device_id: 'device-probe'}),
+          sensor('sensor.synthetic_hall_plug_temperature', 'Hall plug', 'hall', {device_id: 'device-plug', diagnostic: true}),
           sensor('sensor.synthetic_office_temperature', 'Office probe', 'office')],
         configuration: {...base.configuration, rooms: {hall: {temperature_entity_id: probe}}}};
     }
@@ -47,9 +52,11 @@ test('adds, redates and removes a further thermometer and says what each source 
   await expect(group.getByRole('heading', {name: 'More thermometers in this room'})).toBeVisible();
   await expect(group.getByText('such as the one in a smoke alarm')).toBeVisible();
 
-  // Only the room's other temperature sensors are offered: not its probe, not another room's.
+  // Only the room's other thermometers are offered: not its probe, not another room's, not another
+  // reading from the probe's own device, and not a device's internal temperature. Each is named with its entity.
   const picker = group.getByRole('combobox', {name: 'Add a thermometer'});
-  await expect(picker.locator('option')).toHaveText(['Choose a sensor', 'Hall smoke alarm', 'Hall second sensor']);
+  const offered = [`Hall smoke alarm · ${alarm}`, `Hall second sensor · ${second}`];
+  await expect(picker.locator('option')).toHaveText(['Choose a sensor', ...offered]);
   await group.getByRole('button', {name: 'Add thermometer'}).click();
   await expect(group.getByRole('alert')).toHaveText('Choose a sensor to add.');
   expect(requests).toHaveLength(0);
@@ -62,9 +69,10 @@ test('adds, redates and removes a further thermometer and says what each source 
   expect(requests.at(-1)).toMatchObject({action: 'add_room_group_thermometer', room_key: 'hall', entity_id: alarm});
   const member = group.getByRole('listitem');
   await expect(member.getByText('Hall smoke alarm')).toBeVisible();
+  await expect(member.locator('[data-group-entity]')).toHaveText(alarm);
   await expect(member.locator('[data-group-state]')).toHaveText(
     'Checks the probe, and takes over if the probe stops. Reads 0.4 °C lower than the probe, which is allowed for. Reports in steps of about 1.0 °C.');
-  await expect(picker.locator('option')).toHaveText(['Choose a sensor', 'Hall second sensor']);
+  await expect(picker.locator('option')).toHaveText(['Choose a sensor', offered[1]]);
 
   // The time it has really been in the room.
   await member.getByLabel('In this room since').fill('2026-02-01T09:30');
@@ -76,7 +84,7 @@ test('adds, redates and removes a further thermometer and says what each source 
   await member.getByRole('button', {name: 'Remove'}).click();
   await expect(group.getByRole('listitem')).toHaveCount(0);
   expect(requests.at(-1)).toMatchObject({action: 'remove_room_group_thermometer', room_key: 'hall', index: 0});
-  await expect(picker.locator('option')).toHaveText(['Choose a sensor', 'Hall smoke alarm', 'Hall second sensor']);
+  await expect(picker.locator('option')).toHaveText(['Choose a sensor', ...offered]);
 
   // A room without a probe has nothing to check further thermometers against.
   await editor.getByRole('button', {name: 'Office', exact: true}).click();
@@ -103,8 +111,7 @@ test('says when none of a room\'s thermometers gives a usable reading', async ({
   await expect(group.locator('[data-group-own]')).toContainText('The probe has stopped changing.');
   await expect(group.locator('[data-group-state]')).toHaveText(
     'Only checks whether the probe has stopped. It strays 2.9 °C from the probe, too far to stand in for it. Reports in steps of about 1.0 °C.');
-  await expect(group.getByText('Home Assistant has no other temperature sensor in this room.')).toHaveCount(0);
-  await expect(group.getByText('Every other temperature sensor Home Assistant has in this room is already listed.')).toBeVisible();
+  await expect(group.getByText('Every other room thermometer Home Assistant has in this room is already listed.')).toBeVisible();
 });
 
 test('a heater offers the room\'s further thermometers under Add a setting', async ({page}) => {
@@ -141,5 +148,5 @@ test('a heater offers the room\'s further thermometers under Add a setting', asy
   await expect(group.getByRole('heading', {name: 'More thermometers in this room'})).toBeVisible();
   const picker = group.getByRole('combobox', {name: 'Add a thermometer'});
   await expect(picker).toBeFocused();
-  await expect(picker.locator('option')).toHaveText(['Choose a sensor', 'Guest smoke alarm']);
+  await expect(picker.locator('option')).toHaveText(['Choose a sensor', `Guest smoke alarm · ${alarm}`]);
 });

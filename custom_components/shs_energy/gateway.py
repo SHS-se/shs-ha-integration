@@ -156,6 +156,9 @@ class HomeAssistantSource:
         h = self.hass
         registry = er.async_get(h)
         entities = self.entities if entities is None else entities
+        thermometers = {state.entity_id: entry for state in h.states.async_all()
+            if state.entity_id.startswith('sensor.') and (getattr(state, 'attributes', None) or {}).get('device_class') == 'temperature'
+            and (entry := registry.async_get(state.entity_id)) is not None}
         return wire(dict(options=self.configuration.options(),
             configuration_authority={**{key:self.configuration.value[key] for key in ('revision','digest')},
                 'verification_revisions':self.configuration.value.get('verification_revisions', {})},
@@ -165,9 +168,15 @@ class HomeAssistantSource:
             area_names=area_name_by_id(h), entity_areas=entity_area_id_by_id(h),
             # Home Assistant's permanent ID of each temperature sensor, so a room's
             # thermometer is followed through a rename of its entity.
-            entity_registry_ids={state.entity_id:identity for state in h.states.async_all()
-                if state.entity_id.startswith('sensor.') and (getattr(state, 'attributes', None) or {}).get('device_class') == 'temperature'
-                and (identity:=getattr(registry.async_get(state.entity_id), 'id', None))},
+            entity_registry_ids={entity:identity for entity, entry in thermometers.items() if (identity:=getattr(entry, 'id', None))},
+            # Which physical device each temperature sensor is part of, and which
+            # of them Home Assistant marks as diagnostic: a device's own internal
+            # temperature. A room's further thermometers must be other devices
+            # that measure the room, not a second reading from its probe's own
+            # chip, which fails with it.
+            entity_device_ids={entity:device for entity, entry in thermometers.items() if (device:=getattr(entry, 'device_id', None))},
+            diagnostic_entities=sorted(entity for entity, entry in thermometers.items()
+                if getattr(getattr(entry, 'entity_category', None), 'value', getattr(entry, 'entity_category', None)) == 'diagnostic'),
             platforms={entity:item.platform for entity in entities if (item:=registry.async_get(entity))}))
 
     def sources(self):

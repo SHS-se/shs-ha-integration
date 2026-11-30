@@ -343,8 +343,12 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         engine.gateway.connected['contract'] = {'companion_version': 'companion'}
         dashboard = self.dashboard(engine)
         room, air, alarm, elsewhere = 'synthetic_room', 'sensor.synthetic_air', 'sensor.synthetic_alarm_air', 'sensor.synthetic_other_air'
+        chip, plug = 'sensor.synthetic_air_chip', 'sensor.synthetic_plug_chip'
         self.context['area_names'][room] = 'Synthetic room'
-        for entity, area in ((air, room), (alarm, room), (elsewhere, 'another_room')):
+        # What the gateway says of each temperature sensor: its device, and whether it is a device's internal temperature.
+        self.context['entity_device_ids'] = {air: 'device-air', chip: 'device-air', alarm: 'device-alarm', plug: 'device-plug'}
+        self.context['diagnostic_entities'] = [plug]
+        for entity, area in ((air, room), (alarm, room), (chip, room), (plug, room), (elsewhere, 'another_room')):
             self.context['entity_areas'][entity] = area
             self.context['entity_names'][entity] = entity
             self.context['entity_ids'].append(entity)
@@ -355,7 +359,7 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
                 return dict(context=self.context, states={entity: {
                     'entity_id': entity, 'state': '21', 'last_updated': datetime.now(timezone.utc).isoformat(),
                     'attributes': {'unit_of_measurement': '°C', 'device_class': 'temperature', 'state_class': 'measurement'},
-                } for entity in (air, alarm, elsewhere)}, preferences={}, meter_areas={})
+                } for entity in (air, alarm, chip, plug, elsewhere)}, preferences={}, meter_areas={})
             return await request(operation, body)
 
         self.service.source.request = catalog
@@ -367,11 +371,16 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
                 async def post(operation, **body):
                     response = await client.post(f'/api/configuration/{operation}', json={'room_key': room, **body})
                     return response.status, await response.json()
-                # Only another temperature sensor Home Assistant has in this room can be added.
-                for refused in (elsewhere, air, 'sensor.synthetic_unknown'):
+                # Only another thermometer Home Assistant has in this room can be added: not another reading
+                # from the probe's own device, and not a device's own internal temperature.
+                for refused, reason in ((elsewhere, 'in this room'), (air, 'already the room'), ('sensor.synthetic_unknown', 'in this room'),
+                                        (chip, 'same device as the room'), (plug, 'own internal temperature')):
                     status, reply = await post('add_room_group_thermometer', entity_id=refused)
                     self.assertEqual(status, 409, reply)
-                    self.assertIn('room_group_thermometer', reply['field_errors'])
+                    self.assertIn(reason, reply['field_errors']['room_group_thermometer'][0])
+                listed = {entity['entity_id']: entity for entity in (await engine.editor.view())['entities']}
+                self.assertEqual((listed[chip]['device_id'], listed[plug]['diagnostic']), ('device-air', True))
+                self.assertNotIn('diagnostic', listed[alarm])
                 status, reply = await post('add_room_group_thermometer', entity_id=alarm)
                 self.assertEqual(status, 200, reply)
                 shown = reply['room_thermometers'][room]['more']

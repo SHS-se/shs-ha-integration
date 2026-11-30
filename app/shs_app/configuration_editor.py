@@ -77,10 +77,13 @@ class ConfigurationEditor:
 
     def entities(self):
         result = []
+        # Told by the gateway for temperature sensors; one that does not say leaves both empty.
+        devices, diagnostic = self.context.get('entity_device_ids') or {}, set(self.context.get('diagnostic_entities') or ())
         for key,state in sorted(self.catalog.states.items()):
             area = self.context['entity_areas'].get(key)
             a = state.attributes
             result.append(dict(entity_id=key,name=a.get('friendly_name') or key,domain=key.split('.')[0],
+                **({'device_id': devices[key]} if key in devices else {}), **({'diagnostic': True} if key in diagnostic else {}),
                 state=state.state[:120],unit=a.get('unit_of_measurement'),last_updated=state.last_updated.isoformat(),
                 device_class=a.get('device_class'),state_class=a.get('state_class'),minimum=a.get('min'),maximum=a.get('max'),options=a.get('options',[]),
                 area_id=area,area_name=self.context['area_names'].get(area)))
@@ -198,6 +201,13 @@ class ConfigurationEditor:
                         raise ValueError('Choose the room\'s temperature probe first.')
                     if own['temperature_entity_id'] == source:
                         raise ValueError('That sensor is already the room\'s temperature probe.')
+                    # A second reading from the probe's own device fails with the probe, and a
+                    # device's internal temperature is not the room's.
+                    devices = self.context.get('entity_device_ids') or {}
+                    if devices.get(source) and devices.get(source) == devices.get(own['temperature_entity_id']):
+                        raise ValueError('That sensor is part of the same device as the room\'s probe, so it cannot check it. Choose a sensor on another device.')
+                    if source in (self.context.get('diagnostic_entities') or ()):
+                        raise ValueError('That is a device\'s own internal temperature, not the room\'s. Choose a sensor that measures the room.')
                     await thermometers.add_further(room, source, since)
                 elif type(body.get('index')) is not int:
                     raise ValueError('Choose a thermometer from the room\'s list')
