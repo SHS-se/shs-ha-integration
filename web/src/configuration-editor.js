@@ -1757,9 +1757,11 @@ class ShsEnergyConfigPanel extends HTMLElement {
   }
 
   _renderStandaloneRoomProbe(room, probe) {
+    // A device's own internal temperature, such as a thermometer's chip, is not
+    // the room's. It is only listed when it is already the probe, so it can be changed.
     const choices = (this._data.entities || []).filter(entity => entity.area_id === room &&
       entity.domain === "sensor" && entity.device_class === "temperature" &&
-      entity.state_class === "measurement" && entity.unit === "°C");
+      entity.state_class === "measurement" && entity.unit === "°C" && (!entity.diagnostic || entity.entity_id === probe));
     const current = this._standaloneProbeDraft?.room === room ? this._standaloneProbeDraft.source : probe || "";
     const error = this._standaloneProbeError?.room === room ? this._standaloneProbeError.message : "";
     const selected = choice => choice === current ? "selected" : "";
@@ -1767,7 +1769,7 @@ class ShsEnergyConfigPanel extends HTMLElement {
       <select data-standalone-probe data-room-key="${this._escape(room)}" ${error ? 'aria-invalid="true" aria-describedby="room-probe-error"' : ""}>
         <option value="">No probe</option>
         ${probe && !choices.some(item => item.entity_id === probe) ? `<option value="${this._escape(probe)}" ${selected(probe)}>${this._escape(probe)} · Unavailable</option>` : ""}
-        ${choices.map(entity => `<option value="${this._escape(entity.entity_id)}" ${selected(entity.entity_id)}>${this._escape(entity.name)}</option>`).join("")}
+        ${choices.map(entity => `<option value="${this._escape(entity.entity_id)}" ${selected(entity.entity_id)}>${this._escape(entity.name)} · ${this._escape(entity.entity_id)}${entity.diagnostic ? " · Device's internal temperature" : ""}</option>`).join("")}
       </select></label></div>
       ${error ? `<p id="room-probe-error" role="alert">${this._escape(error)}</p>` : ""}
       <button type="button" class="primary" data-action="save-room-probe" data-room-key="${this._escape(room)}"

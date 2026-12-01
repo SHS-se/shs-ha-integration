@@ -288,18 +288,23 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         engine.gateway.connected['contract'] = {'companion_version': 'companion'}
         dashboard = self.dashboard(engine)
         room, air, water = 'synthetic_room', 'sensor.synthetic_air', 'sensor.synthetic_water'
+        chip = 'sensor.synthetic_air_chip'
         self.context['area_names'][room] = 'Synthetic room'
-        self.context['entity_areas'][air] = room
-        self.context['entity_names'][air] = 'Synthetic air'
-        self.context['entity_ids'].append(air)
+        for entity in (air, chip):
+            self.context['entity_areas'][entity] = room
+            self.context['entity_names'][entity] = 'Synthetic air'
+            self.context['entity_ids'].append(entity)
+        # The thermometer's own chip temperature, on the same device and under the same name.
+        self.context['entity_device_ids'] = {air: 'device-air', chip: 'device-air'}
+        self.context['diagnostic_entities'] = [chip]
         request = self.service.source.request
 
         async def catalog(operation, body):
             if operation == 'catalog':
-                return dict(context=self.context, states={air: {
-                    'entity_id': air, 'state': '21', 'last_updated': datetime.now(timezone.utc).isoformat(),
+                return dict(context=self.context, states={entity: {
+                    'entity_id': entity, 'state': '21', 'last_updated': datetime.now(timezone.utc).isoformat(),
                     'attributes': {'unit_of_measurement': '°C', 'device_class': 'temperature', 'state_class': 'measurement'},
-                }}, preferences={}, meter_areas={})
+                } for entity in (air, chip)}, preferences={}, meter_areas={})
             return await request(operation, body)
 
         self.service.source.request = catalog
@@ -314,6 +319,13 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
                 'room_key': room, 'temperature_entity_id': air}
         with patch.object(engine, 'cloud_job', AsyncMock()):
             async with TestClient(TestServer(create_app(dashboard, self.root, trusted_peer='127.0.0.1'))) as client:
+                # A device's own internal temperature is not accepted as the room's probe.
+                response = await client.post('/api/configuration/save_room_probe',
+                                             json={**body, 'request_id': 'synthetic-chip', 'temperature_entity_id': chip})
+                refused = await response.json()
+                self.assertEqual(response.status, 409, refused)
+                self.assertIn('own internal temperature', refused['field_errors']['temperature_entity_id'][0])
+                self.assertEqual(engine.configuration.revision, revision)
                 response = await client.post('/api/configuration/save_room_probe', json=body)
                 saved = await response.json()
                 self.assertEqual(response.status, 200, saved)

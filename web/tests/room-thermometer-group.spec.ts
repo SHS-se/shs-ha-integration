@@ -150,3 +150,30 @@ test('a heater offers the room\'s further thermometers under Add a setting', asy
   await expect(picker).toBeFocused();
   await expect(picker.locator('option')).toHaveText(['Choose a sensor', `Guest smoke alarm · ${alarm}`]);
 });
+
+test('a room\'s probe picker names each sensor and leaves out a device\'s internal temperature', async ({page}) => {
+  const probe = 'sensor.synthetic_store_temperature';
+  const chip = 'sensor.synthetic_store_device_temperature';
+  const sensor = (entity_id: string, more = {}) => ({entity_id, name: 'Store TH Temperature', domain: 'sensor', area_id: 'store',
+    device_class: 'temperature', state_class: 'measurement', unit: '°C', device_id: 'device-store', ...more});
+  let current: string | null = null;
+  await page.route('**/api/configuration/get', async route => {
+    const base = await (await route.fetch()).json();
+    await route.fulfill({json: {...base, rooms: {store: 'Store'}, devices: [],
+      entities: [sensor(probe), sensor(chip, {diagnostic: true})],
+      configuration: {...base.configuration, rooms: current ? {store: {temperature_entity_id: current}} : {}}}});
+  });
+  await page.goto('./#settings');
+  const editor = page.locator('shs-configuration-editor');
+  await editor.getByRole('button', {name: 'Rooms', exact: true}).click();
+  const picker = editor.getByRole('combobox', {name: 'Room temperature probe'});
+  // Two sensors share a name in Home Assistant; only the one that measures the room is offered.
+  await expect(picker.locator('option')).toHaveText(['No probe', `Store TH Temperature · ${probe}`]);
+  // A probe already set to the chip temperature is shown for what it is, so it can be changed.
+  current = chip;
+  await page.reload();
+  await editor.getByRole('button', {name: 'Rooms', exact: true}).click();
+  await expect(picker.locator('option')).toHaveText(['No probe', `Store TH Temperature · ${probe}`,
+    `Store TH Temperature · ${chip} · Device's internal temperature`]);
+  await expect(picker).toHaveValue(chip);
+});

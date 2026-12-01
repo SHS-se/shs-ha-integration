@@ -255,6 +255,8 @@ class ConfigurationEditor:
                     or state.attributes.get('device_class') != 'temperature'
                     or state.attributes.get('state_class') != 'measurement'):
                 raise ConfigurationFieldErrors({'temperature_entity_id': ['Choose a Celsius temperature sensor in this room with recorder statistics.']})
+            if source in (self.context.get('diagnostic_entities') or ()):
+                raise ConfigurationFieldErrors({'temperature_entity_id': ['That is a device\'s own internal temperature, not the room\'s. Choose a sensor that measures the room.']})
 
         async def set_probe(existing):
             if any(mapping.get(c.ROOM_AREA_FIELD) == room for mapping in existing.get(c.OPT_DEVICE_CONTROL_MAPPINGS, {}).values()):
