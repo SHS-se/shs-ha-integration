@@ -18,7 +18,7 @@ from typing import Any, Protocol
 from .thermal import configured_room_air_probes, house_temperature_quarters, quarter_means, thermal_zone_inputs, time_weighted_quarters
 from .probe_evidence import native_probe_bounds, probe_interval_facts
 from .room_thermometers import present_key
-from .room_thermometer_group import Member, resolve as resolve_room_group
+from .room_thermometer_group import RULES_REVISION as ROOM_GROUP_RULES_REVISION, Member, resolve as resolve_room_group
 from .household_ports import HouseholdReadError
 from .counter_reading import COUNTER_PROCESSING_REVISION
 
@@ -114,6 +114,9 @@ class HeatingHistorySources:
             del identity["probe_keys"]
         if not identity["room_groups"]:
             del identity["room_groups"]
+        else:
+            # What a group's rules made of the history is sent again when they change.
+            identity["room_group_rules"] = ROOM_GROUP_RULES_REVISION
         return sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
     @property

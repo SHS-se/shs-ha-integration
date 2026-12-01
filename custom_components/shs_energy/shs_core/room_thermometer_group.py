@@ -3,8 +3,9 @@
 A room keeps its own "Room temperature" sensor, here the reference, and may be
 given further thermometers. They are not averaged. Every source is put on the
 reference's scale by its steady offset, the sources that report most finely
-form the value, and the others watch: they are how a failed source is noticed,
-and one that follows the room stands in when no finer source is healthy.
+form the value, and the others watch: they show when a source departs from
+the room, and one that follows the room stands in when no finer source is
+healthy. A source that stops is noticed by itself, by time alone.
 
 Everything is read from Recorder statistics (mean, minimum and maximum per
 interval), so a replay of retained history resolves the same way. What is
@@ -14,21 +15,19 @@ falls on, never from the interval itself:
 - its offset to the reference, the median difference of their hourly means;
 - its spread, how far that difference usually strays from the offset. A source
   that strays far does not follow the room (a sensor on the ceiling above a
-  heater, say). It never forms the value; it can still show that another
-  source has stopped.
+  heater, say). It never forms the value.
 
 A source's step, the size of its reports while the room moves, is measured
 from its raw reports by the caller and passed in.
 
 Rules, in order, for one interval:
 
-1. A source that has shown one value for three hours or more, while another
-   has ranged by more than their tolerance since it last changed, is stuck,
-   and stays so until it changes.
+1. A source that has shown one value for three hours or more is stuck, and
+   stays so until it changes. Time is the only test: what other sources did
+   meanwhile does not matter.
 2. Of the healthy sources that follow the room: with three or more, one that
-   departs from their median is left out. With two that disagree, one that
-   has shown one value for three hours while the other moved is stuck;
-   otherwise nothing says which is right and there is no reading.
+   departs from their median is left out. Two that disagree give no reading:
+   nothing says which is right.
 3. The value is formed by those that measure (the reference, and a further
    source that reports at least as finely): one alone, the mean of two, the
    median of three or more. With none, the sources that stand in form it the
@@ -55,11 +54,16 @@ DEFAULT_STEP_C = 0.5
 MEASURES_STEP_RATIO = 1.25
 # No two sources are held to closer agreement than this.
 TOLERANCE_FLOOR_C = 1.0
-# How long a source must have shown one value before it can be called stuck.
-# Healthy sources go this long without a change only in a room that is still.
+# A source that has shown one value this long is stuck. The healthy sources
+# measured went at most two hours without a change (owner, 1 December 2026:
+# "stuck means stuck"; the only threshold is the time).
 STUCK_AFTER = timedelta(hours=3)
 # Fewest changes between reports that give a step.
 MINIMUM_STEP_REPORTS = 20
+# The rules' revision. A room with further thermometers sends its history
+# again once when it changes, so that what it sent is what the rules now give.
+# 2: stuck is one value for STUCK_AFTER, whatever the other sources did.
+RULES_REVISION = 2
 
 
 @dataclass(frozen=True)
@@ -126,51 +130,29 @@ def _flat(row) -> bool:
     return row[1] is not None and row[2] is not None and row[1] == row[2]
 
 
-def _stuck(sources, series, order, tolerance):
-    """Per source, the interval starts at which it is stuck, and since when it has shown one value.
+def _stuck(sources, series, order):
+    """Per source, the interval starts at which it is stuck.
 
-    A source's run is the stretch over which it has shown one unchanging value.
-    Once the run is ``STUCK_AFTER`` long, the source is stuck from the interval
-    in which another source, over that same stretch, has ranged by more than
-    the two sources' tolerance.
+    A source's run is the stretch over which it has shown one unchanging
+    value. Once the run is ``STUCK_AFTER`` long the source is stuck, until it
+    shows another value.
     """
     stuck = {source: set() for source in sources}
-    held_since = {source: {} for source in sources}
-    run = {source: None for source in sources}   # (value, index of the run's first interval)
-    spans = {source: {} for source in sources}   # per run start: [low, high] ranged by this source since
-    for index, at in enumerate(order):
-        rows = {source: series[source].get(at) for source in sources}
-        for source, row in rows.items():
+    run = {source: None for source in sources}   # (value, start of the run)
+    for at in order:
+        for source in sources:
+            row = series[source].get(at)
             if row is None:
                 continue  # A missing interval neither ends a run nor adds to it.
             value = row[1] if _flat(row) else None
-            if value is None or run[source] is None or run[source][0] != value:
-                run[source] = (value, index) if value is not None else None
-        # Every source's range since each open run began.
-        starts = {held[1] for held in run.values() if held is not None}
-        for source, row in rows.items():
-            if row is None:
+            if value is None:
+                run[source] = None
                 continue
-            low = row[1] if row[1] is not None else row[0]
-            high = row[2] if row[2] is not None else row[0]
-            kept = spans[source]
-            for begun in starts:
-                span = kept.get(begun)
-                kept[begun] = [low, high] if span is None else [min(span[0], low), max(span[1], high)]
-            for begun in [begun for begun in kept if begun not in starts]:
-                del kept[begun]
-        for source, held in run.items():
-            if held is None or rows[source] is None:
-                continue
-            held_since[source][at] = order[held[1]]
-            if at - order[held[1]] < STUCK_AFTER:
-                continue
-            for other in sources:
-                span = spans[other].get(held[1])
-                if other != source and span is not None and span[1] - span[0] > tolerance(source, other):
-                    stuck[source].add(at)
-                    break
-    return stuck, held_since
+            if run[source] is None or run[source][0] != value:
+                run[source] = (value, at)
+            if at - run[source][1] >= STUCK_AFTER:
+                stuck[source].add(at)
+    return stuck
 
 
 def learn(reference, members, hourly, stuck, before):
@@ -199,21 +181,17 @@ def learn(reference, members, hourly, stuck, before):
     return learned
 
 
-def _tolerances(reference, learned, steps):
+def _agreement(reference, learned):
     def spread(source):
         if source == reference:
             return 0.0
         known = learned.get(source)
         return known.spread_c if known else UNKNOWN_SPREAD_C
 
-    def stuck(source, other):
-        step = (steps or {}).get(source) or DEFAULT_STEP_C
-        return max(TOLERANCE_FLOOR_C, step + 2 * max(spread(source), spread(other)))
-
     def agreement(source):
         return max(TOLERANCE_FLOOR_C, 3 * spread(source))
 
-    return stuck, agreement
+    return agreement
 
 
 def resolve(reference, members, hourly, window, *, steps=None, reference_since=None):
@@ -249,18 +227,16 @@ def resolve(reference, members, hourly, window, *, steps=None, reference_since=N
 
     # A source says nothing about the room outside the time it counts for it.
     series = {source: {at: row for at, row in rows.items() if counts(source, at)} for source, rows in series.items()}
-    first_stuck, _ = _tolerances(reference, {}, steps)
-    provisional, _ = _stuck(sources, series, order, first_stuck)
+    stuck = _stuck(sources, series, order)
     result, last = {}, {}
     days = {}
     for at in starts:
         day = at.astimezone(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
         if day not in days:
             learned = learn(reference, members, {source: {when: row for when, row in rows.items() if when < starts[0]}
-                                                 for source, rows in series.items()}, provisional, day)
-            stuck_tolerance, agreement = _tolerances(reference, learned, steps)
-            days[day] = (learned, *_stuck(sources, series, order, stuck_tolerance), agreement)
-        learned, stuck, held_since, agreement = days[day]
+                                                 for source, rows in series.items()}, stuck, day)
+            days[day] = (learned, _agreement(reference, learned))
+        learned, agreement = days[day]
         last = learned
         own_step = steps.get(reference) or DEFAULT_STEP_C
         notes, following = [], []
@@ -287,14 +263,8 @@ def resolve(reference, members, hourly, window, *, steps=None, reference_since=N
             result[at] = Resolution(None, (), tuple(notes), "no_source")
             continue
         if len(following) == 2 and abs(following[0][1] - following[1][1]) > max(agreement(following[0][0]), agreement(following[1][0])):
-            # One that has shown one value for hours while the other moved has stopped.
-            still = [source for source, _ in following
-                     if (since := held_since[source].get(at)) is not None and at - since >= STUCK_AFTER]
-            if len(still) != 1:
-                result[at] = Resolution(None, (), tuple(notes), "disagree")
-                continue
-            notes.append((still[0], "stuck"))
-            following = [(source, value) for source, value in following if source != still[0]]
+            result[at] = Resolution(None, (), tuple(notes), "disagree")
+            continue
         measuring = [(source, value) for source, value in following if source == reference
                      or (steps.get(source) is not None and steps[source] <= MEASURES_STEP_RATIO * own_step)]
         forming = measuring or following

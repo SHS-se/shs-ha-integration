@@ -171,7 +171,7 @@ from .heating_lineage import validate_heating_lineage, heating_source_segments, 
 from .room_thermometers import (present_key, wire as room_thermometer_wire, timeline as room_thermometer_timeline,
     changed_from as room_thermometers_changed_from, normalised as room_thermometer_lists,
     further_normalised, further_timeline, further_changed_from)
-from .room_thermometer_group import Member as RoomGroupMember, report_step
+from .room_thermometer_group import Member as RoomGroupMember, RULES_REVISION as ROOM_GROUP_RULES_REVISION, report_step
 from .thermal import (
     HOUSE_HISTORY_KEY,
     ROOM_TEMPERATURE_FLATLINE_HOURS,
@@ -1886,6 +1886,19 @@ class Household:
         # own thermometers.
         resent_rooms = set()
 
+        def rules_changed(room_cursor, rooms):
+            """From when a group's rules other than those a cursor was written under change these rooms.
+
+            A room with further thermometers is formed by the group's rules from
+            the time its first further thermometer counts. ``never`` when the
+            rules are the same or none of the rooms has a group.
+            """
+            if room_cursor.get("group_rules") == ROOM_GROUP_RULES_REVISION:
+                return never
+            starts = [datetime.fromisoformat(since).astimezone(timezone.utc)
+                      for room in rooms for since, _, _ in grouped.get(room, [])]
+            return min(starts, default=never)
+
         def own_change(room_cursor, room):
             """From when one room's own thermometers differ from those a cursor was written for.
 
@@ -1897,7 +1910,7 @@ class Household:
             own = room_thermometers_changed_from({room: before[room]}, {room: dated[room]})
             # A cursor written before rooms had further thermometers had none.
             regrouped = further_changed_from({room: earlier.get(room, [])}, {room: grouped.get(room, [])})
-            return None if own is None or regrouped is None else min(own, regrouped)
+            return None if own is None or regrouped is None else min(own, regrouped, rules_changed(room_cursor, [room]))
 
         prepared = []
         for binding in sources.bindings:
@@ -1913,7 +1926,7 @@ class Household:
                     and room_cursor.get("steady") == room_sources.steady_signature and "thermometers" in room_cursor):
                 differs = room_thermometers_changed_from(room_cursor["thermometers"], dated)
                 regrouped = further_changed_from(room_cursor.get("further", {}), grouped)
-                differs = None if differs is None or regrouped is None else min(differs, regrouped)
+                differs = None if differs is None or regrouped is None else min(differs, regrouped, rules_changed(room_cursor, grouped))
                 thermometers_differ = (differs if thermometers_differ is ... else
                     None if differs is None or thermometers_differ is None else min(thermometers_differ, differs))
                 own = own_change(room_cursor, binding.room_key)
@@ -1950,6 +1963,7 @@ class Household:
             windows.setdefault((recent_start, recent_end), []).append(binding)
             next_cursor = {"source_key": binding.source_key, "signature": room_sources.signature,
                            "steady": room_sources.steady_signature, "thermometers": dated, "further": grouped,
+                           "group_rules": ROOM_GROUP_RULES_REVISION,
                            "accepted_until": recent_end.isoformat(),
                            "before": room_cursor["before"] if isinstance(room_cursor, dict)
                            and room_cursor.get("signature") == room_sources.signature
@@ -1992,7 +2006,7 @@ class Household:
                     at = own_change(recorded, room)
                     if at != never:
                         changed_rooms[room] = at
-            evidence["timelines"] = {"thermometers": dated, "further": grouped}
+            evidence["timelines"] = {"thermometers": dated, "further": grouped, "group_rules": ROOM_GROUP_RULES_REVISION}
             # A room that sends its own history again from the change sends the
             # home's thermometer readings for that time with it. A room with a
             # thermometer and no heater sends no history of its own, so a

@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 from math import pi, sin
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from test_heating_history import PROBES, Recorder, binding, capture, owner, source_fixture
 from household_fixture import Rig
@@ -36,8 +36,9 @@ def heat(minute):
 class Sensor:
     """A thermometer as the Recorder sees it: the value last reported, held until the next."""
 
-    def __init__(self, *, offset=0.0, step=0.5, heartbeat=50, resolution=0.01, stratified=0.0, phase=0):
+    def __init__(self, *, offset=0.0, step=0.5, heartbeat=50, resolution=0.01, stratified=0.0, phase=0, shape=room):
         self.offset, self.step, self.heartbeat, self.resolution, self.stratified, self.phase = offset, step, heartbeat, resolution, stratified, phase
+        self.shape = shape
         self.frozen_from = self.absent_from = None
         self.disturbed = {}
 
@@ -48,7 +49,7 @@ class Sensor:
             if self.absent_from is not None and at >= self.absent_from:
                 values.append(None)
                 continue
-            actual = room(minute) + self.offset + self.stratified * heat(minute) + self.disturbed.get(minute, 0.0)
+            actual = self.shape(minute) + self.offset + self.stratified * heat(minute) + self.disturbed.get(minute, 0.0)
             actual = round(round(actual / self.resolution) * self.resolution, 4)
             frozen = self.frozen_from is not None and at >= self.frozen_from
             if shown is None or (not frozen and (abs(actual - shown) >= self.step or (minute + self.phase) % self.heartbeat == 0)):
@@ -136,21 +137,36 @@ class RoomThermometerGroupTests(unittest.TestCase):
         # The offset is from the hours before the sensor stopped, however long ago.
         self.assertAlmostEqual(learned[COARSE].offset_c, -0.4, delta=0.15)
 
-    def test_a_stopped_source_is_stuck_only_after_three_hours_and_only_once_the_room_has_moved(self):
+    def test_a_source_that_has_shown_one_value_for_three_hours_is_stuck_whatever_the_room_did(self):
         own = Sensor()
         own.frozen_from = WINDOW + timedelta(hours=1)  # the room is still until it is heated at about four
         sensors = {OWN: own, COARSE: Sensor(offset=-0.4, step=1.0, heartbeat=60, resolution=0.0625, phase=7)}
         result, _, window = resolved(sensors, [Member(COARSE)])
-        truth = Sensor().rows(WINDOW, END, 900)
         noticed = min(at for at, resolution in result.items() if notes(resolution).get(OWN) == "stuck")
-        self.assertGreaterEqual(noticed - own.frozen_from, timedelta(hours=3))
-        self.assertLessEqual(noticed - own.frozen_from, timedelta(hours=5))
-        for at, resolution in result.items():
-            if resolution.value is not None and at < noticed:
-                # Until then the stopped value is wrong by less than the tolerance.
-                self.assertAlmostEqual(resolution.value, truth[at][0], delta=1.6)
+        # Three hours after its last report, which may come up to its heartbeat before it stopped.
+        last_change = max(at for at, row in window[OWN].items() if at < noticed and row[1] != row[2])
+        self.assertEqual(noticed - (last_change + timedelta(minutes=15)), timedelta(hours=3))
+        self.assertLessEqual(noticed - own.frozen_from, timedelta(hours=3))
+        # Not a moment sooner: before that it forms the room's value.
+        self.assertTrue(all(OWN in resolution.used for at, resolution in result.items() if at < noticed))
         # It stays stuck until it changes: nothing after is formed from it.
         self.assertTrue(all(OWN not in resolution.used for at, resolution in result.items() if at >= noticed))
+
+    def test_a_stopped_room_sensor_in_a_room_that_barely_moves_is_stuck_and_teaches_no_offset(self):
+        # A flat battery in a room that varies by about a degree a day. The source
+        # beside it never moves far from the stopped value, so only time can tell.
+        quiet = lambda minute: 20.0 + 0.6 * sin(2 * pi * minute / 1440)
+        own, coarse = Sensor(shape=quiet), Sensor(offset=-0.4, step=0.25, heartbeat=60, resolution=0.0625, phase=7, shape=quiet)
+        own.frozen_from = WINDOW - timedelta(days=6)
+        sensors = {OWN: own, COARSE: coarse}
+        result, learned, window = resolved(sensors, [Member(COARSE)])
+        truth = Sensor(shape=quiet).rows(WINDOW, END, 900)
+        for at, resolution in result.items():
+            self.assertEqual(notes(resolution).get(OWN), "stuck")
+            self.assertEqual(resolution.used, (COARSE,))
+            self.assertAlmostEqual(resolution.value, truth[at][0], delta=0.35)
+        # Learned before it stopped, not from the stopped value.
+        self.assertAlmostEqual(learned[COARSE].offset_c, -0.4, delta=0.1)
 
     def test_a_stopped_watcher_is_reported_and_changes_nothing(self):
         coarse = Sensor(offset=-0.4, step=1.0, heartbeat=60, resolution=0.0625, phase=7)
@@ -304,7 +320,7 @@ class RoomThermometerGroupCaptureTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_an_offset_is_kept_from_the_last_time_both_sources_were_healthy(self):
         own = Sensor()
-        own.frozen_from = WINDOW - timedelta(days=8, hours=5)  # stopped before the week the group learns from
+        own.frozen_from = WINDOW - timedelta(days=8)  # stopped before the week the group learns from, after a day beside the other
         coarse = Sensor(offset=-0.4, step=1.0, heartbeat=60, resolution=0.0625, phase=7)
         recorder, result = await self.capture({OWN: own, COARSE: coarse}, [Member(COARSE, BEGIN)])
         status = result.room_groups["room_a"]
@@ -456,6 +472,30 @@ class RoomThermometerGroupExchangeTests(unittest.IsolatedAsyncioTestCase):
         pending, starts, cursor = await upload(added + timedelta(hours=1, minutes=1), cursor)
         self.assertLess(starts["room_a"], since + timedelta(days=2))
         self.assertGreaterEqual(starts["room_b"], added - timedelta(hours=2))
+
+    async def test_a_room_formed_under_earlier_rules_sends_its_history_again_from_its_first_further_thermometer(self):
+        rig, state, probes, end, walked, cursor, upload = await self.two_heated_rooms()
+        added = end + timedelta(hours=2)
+        since = added - timedelta(days=20)
+        # Captured and caught up while the group's rules were an earlier revision.
+        with patch("shs_core.heating_history.ROOM_GROUP_RULES_REVISION", 1), patch("shs_core.household.ROOM_GROUP_RULES_REVISION", 1):
+            state["more"] = rt.further_added({}, "room_a", COARSE, now=added, since=since.isoformat())
+            pending, starts, cursor = await upload(added + timedelta(hours=1), cursor)
+            self.assertEqual(pending["rooms"]["room_a"]["group_rules"], 1)
+        later = added + timedelta(days=1)
+        for room in cursor["rooms"].values():
+            room["accepted_until"] = (later - timedelta(hours=1)).isoformat()
+        # The rules change: only the room with a group sends again, from its first further thermometer.
+        pending, starts, cursor = await upload(later, cursor)
+        self.assertLess(starts["room_a"], since)
+        self.assertGreaterEqual(starts["room_a"], since - timedelta(hours=2))
+        self.assertGreaterEqual(starts["room_b"], later - timedelta(hours=3))
+        self.assertEqual(pending["rooms"]["room_a"]["group_rules"], 2)
+        self.assertEqual(pending["probe_evidence"].get("repair_windows", []), [])
+        # Once: the next step goes on from there.
+        pending, starts, cursor = await upload(later + timedelta(minutes=1), cursor)
+        self.assertLess(starts["room_a"], since + timedelta(days=2))
+        self.assertGreaterEqual(starts["room_a"], since)
 
     async def test_an_exchanged_thermometer_sends_only_its_own_rooms_history_again(self):
         rig, state, probes, end, walked, cursor, upload = await self.two_heated_rooms()
