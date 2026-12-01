@@ -39,7 +39,7 @@ class Sensor:
     def __init__(self, *, offset=0.0, step=0.5, heartbeat=50, resolution=0.01, stratified=0.0, phase=0, shape=room):
         self.offset, self.step, self.heartbeat, self.resolution, self.stratified, self.phase = offset, step, heartbeat, resolution, stratified, phase
         self.shape = shape
-        self.frozen_from = self.absent_from = None
+        self.frozen_from = self.absent_from = self.resumed_from = None
         self.disturbed = {}
 
     def held(self, minutes):
@@ -51,7 +51,7 @@ class Sensor:
                 continue
             actual = self.shape(minute) + self.offset + self.stratified * heat(minute) + self.disturbed.get(minute, 0.0)
             actual = round(round(actual / self.resolution) * self.resolution, 4)
-            frozen = self.frozen_from is not None and at >= self.frozen_from
+            frozen = self.frozen_from is not None and at >= self.frozen_from and (self.resumed_from is None or at < self.resumed_from)
             if shown is None or (not frozen and (abs(actual - shown) >= self.step or (minute + self.phase) % self.heartbeat == 0)):
                 shown = actual
             values.append(shown)
@@ -167,6 +167,26 @@ class RoomThermometerGroupTests(unittest.TestCase):
             self.assertAlmostEqual(resolution.value, truth[at][0], delta=0.35)
         # Learned before it stopped, not from the stopped value.
         self.assertAlmostEqual(learned[COARSE].offset_c, -0.4, delta=0.1)
+
+    def test_a_room_sensor_given_a_new_battery_forms_the_rooms_value_again_once_it_changes(self):
+        own = Sensor()
+        own.frozen_from = WINDOW - timedelta(days=4)
+        own.resumed_from = WINDOW + timedelta(hours=8, minutes=50)  # the battery changed
+        sensors = {OWN: own, COARSE: Sensor(offset=-0.4, step=1.0, heartbeat=60, resolution=0.0625, phase=7)}
+        result, learned, window = resolved(sensors, [Member(COARSE)])
+        before = [resolution for at, resolution in result.items() if at < own.resumed_from - timedelta(minutes=15)]
+        self.assertTrue(before and all(resolution.used == (COARSE,) and notes(resolution).get(OWN) == "stuck" for resolution in before))
+        # From the first quarter in which it shows another value it is not stuck, and from
+        # then on the room's value is its own again, on the room's scale as before.
+        changed = min(at for at, row in window[OWN].items() if at >= own.frozen_from and row[1] != row[2])
+        after = {at: resolution for at, resolution in result.items() if at >= changed}
+        self.assertTrue(after and all(notes(resolution).get(OWN) != "stuck" for resolution in after.values()))
+        settled = [resolution for at, resolution in after.items() if at >= changed + timedelta(minutes=15)]
+        self.assertTrue(settled and all(resolution.used == (OWN,) for resolution in settled))
+        self.assertTrue(all(resolution.value == round(window[OWN][at][0], 4) for at, resolution in after.items()
+                            if resolution.used == (OWN,)))
+        # The stand-in's offset is still the one from before the battery went flat.
+        self.assertAlmostEqual(learned[COARSE].offset_c, -0.4, delta=0.15)
 
     def test_a_stopped_watcher_is_reported_and_changes_nothing(self):
         coarse = Sensor(offset=-0.4, step=1.0, heartbeat=60, resolution=0.0625, phase=7)
