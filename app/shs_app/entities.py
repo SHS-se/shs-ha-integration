@@ -16,6 +16,12 @@ class EntityContext:
         self.household=engine.household
         self.entry=SimpleNamespace(entry_id=engine.identity['entry_id'],data=engine.backends.credentials())
         self.mirror=engine.mirror
+        self._options=None
+    def resolved_options(self):
+        # This context lives for one synchronous projection, with no awaits.
+        if self._options is None:
+            self._options=self.household.resolved_options()
+        return self._options
     def __getattr__(self,name):
         value=getattr(self.household,name)
         if name in self._shared_display_values:
@@ -64,11 +70,12 @@ def project_entities(engine,devices):
 
 def project_modes(context,devices):
     modes={}
+    options=context.resolved_options()
     for device in devices:
         owner=device['permission']['controller_id'];status=context.controller.status.get(owner,{})
         if owner=='battery':status={**status,'battery_runtime':context.battery_runtime.snapshot()}
-        _,slot=context.binding_plan_for(owner,context.resolved_options())
-        mode=device_mode(context.resolved_options(),owner)
+        _,slot=context.binding_plan_for(owner,options)
+        mode=device_mode(options,owner)
         modes[device['key']]=dict(mode=mode,attributes={'device_key':device['key'],
             'controlling_blocked_reason':device['permission']['reason'],**controller_explanation(owner,mode,status,slot)})
     return modes

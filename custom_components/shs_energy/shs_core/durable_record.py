@@ -31,7 +31,13 @@ class DurableRecord:
         return self._decode(self._encode(await self.async_read()))
 
     async def async_save(self, record):
-        await self._store.async_save(record)
+        try:
+            await self._store.async_save(record)
+        except BaseException:
+            # A cancelled worker settles before returning, and may already have
+            # replaced the file. Never let a later merge use the older cache.
+            self._record, self._loaded = None, False
+            raise
         try:
             self._record = self._decode(self._encode(record))
         except (TypeError, ValueError):

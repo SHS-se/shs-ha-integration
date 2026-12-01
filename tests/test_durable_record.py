@@ -83,6 +83,24 @@ class DurableRecordTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await record.async_read(), {'kept': True})
         self.assertEqual(store.loads, 2)
 
+    async def test_cancelled_save_rereads_a_record_that_was_already_committed(self):
+        committed = asyncio.Event()
+        class CommittedThenWaiting(FileStore):
+            async def async_save(self, record):
+                await super().async_save(record)
+                committed.set()
+                await asyncio.Event().wait()
+        store = CommittedThenWaiting({'cursor': 'old', 'plan': 'retained'})
+        record = self.record(store)
+        previous = await record.async_read()
+        saving = asyncio.create_task(record.async_save({'cursor': 'new', 'plan': 'retained'}))
+        await committed.wait()
+        saving.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await saving
+        self.assertEqual((await record.async_read())['cursor'], 'new')
+        self.assertEqual(previous['cursor'], 'old')
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -37,7 +37,7 @@ from .physical_ports import RemoteDevices, RemoteBattery
 from .records import RecordStore
 from shs_core.connection_health import RetryBackoff
 from shs_core.api import ShsConnectionError
-from .projection import DisplayPlan
+from .projection import display_plan, PlanView
 from .sources import ObservationMirror, RemoteHistory
 from .upgrades import open_runtime_schema
 from .configuration import Configuration
@@ -126,7 +126,7 @@ class AppEngine:
         self.mirror = ObservationMirror()
         self.repairs = {}
         self.cached = {}
-        self.display_plan = DisplayPlan()
+        self.display_plan = PlanView(display_plan)
         self.started = False
         self.consume_lock = asyncio.Lock()
         self.configuration = None

@@ -25,7 +25,7 @@ class CaptureRecord:
         self.baseline = {key:deepcopy(stored.get(key)) for key in SOURCE_FIELDS}
 
     async def current(self):
-        stored = await self.drain.household._store.async_load() or {}
+        stored = await self.drain.household._store.async_read() or {}
         if (self.revision != self.drain.revision()
                 or any(stored.get(key) != value for key,value in self.baseline.items())):
             raise CaptureSuperseded()
@@ -37,9 +37,11 @@ class CaptureRecord:
         h = self.drain.household
         async with h._push_lock:
             stored = await self.current()
-            stored['counter_peak_evidence'] = deepcopy(captured['counter_peak_evidence'])
-            await h._store.async_save(stored)
-            self.baseline['counter_peak_evidence'] = deepcopy(stored['counter_peak_evidence'])
+            evidence = captured['counter_peak_evidence']
+            if evidence == stored.get('counter_peak_evidence'):
+                return  # The same qualification is already durable.
+            await h._store.async_save(dict(stored, counter_peak_evidence=evidence))
+            self.baseline['counter_peak_evidence'] = deepcopy(evidence)
 
 
 class HeatingHistoryDrain:
@@ -101,11 +103,14 @@ class HeatingHistoryDrain:
             return None
         async with h._push_lock:
             revision = self.revision()
-            stored = await h._store.async_load() or {}
+            stored = await h._store.async_read() or {}
             end = quarter_start(h.ports.utcnow())
             if revision == self.checked_revision and not self.pending(stored, end):
                 return False
             record = CaptureRecord(self, revision, stored)
+            # The collector replaces its ledger with validated private entries.
+            # Its draft must not change the shared committed record's keys.
+            stored = dict(stored)
         # The existing collector only reads ports and saves counter evidence.
         # A shallow view replaces that save owner without mutating the live
         # Household; execution and foreground cloud operations keep their store.
@@ -128,7 +133,7 @@ class HeatingHistoryDrain:
         async with asyncio.timeout(20):
             result = await h.client.submit_optimisation(body)
         async with h._push_lock:
-            stored = await record.current()
+            stored = dict(await record.current())
             accepted = accepted_heating_cursor(result, rows, pending,
                 stored.get('heating_history_cursor'), probe_observations=probes)
             if accepted is not None:

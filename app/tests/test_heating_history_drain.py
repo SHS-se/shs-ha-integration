@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import tempfile
+import sys
 from types import MethodType, SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
@@ -14,6 +15,8 @@ from shs_core.household import Household
 from shs_core.controller import ScheduledController
 from shs_app.records import RecordStore
 from shs_core.durable_record import DurableRecord
+
+sys.path.append(str(Path(__file__).parents[2]/'tests'))
 
 
 class HistoryDrainTests(unittest.IsolatedAsyncioTestCase):
@@ -170,6 +173,78 @@ class HistoryDrainTests(unittest.IsolatedAsyncioTestCase):
         self.revision+=1
         await self.drain.step()
         self.assertEqual(len(self.bodies),1)
+
+    async def test_idle_checks_and_capture_fences_do_not_serialize_the_whole_record(self):
+        stored = await self.h._store.async_load()
+        stored['optimisation_plan'] = {'diagnostics':'synthetic' * 10000}
+        for row in stored['heating_history_cursor']['rooms'].values():
+            row['before']=(self.end-timedelta(days=400)).isoformat()
+        await self.h._store.async_save(stored)
+        shared = await self.h._store.async_read()
+        self.drain.checked_revision=self.revision
+        with patch.object(self.h._store,'_encode',wraps=self.h._store._encode) as encode:
+            for _ in range(3):
+                self.assertFalse(await self.drain.step())
+            encode.assert_not_called()
+            self.revision+=1
+            await self.drain.step()
+            self.assertEqual(encode.call_count,1,'only the acknowledged durable save refreshes the cache')
+        self.assertEqual(shared,stored,'a capture never mutates an earlier committed snapshot')
+
+    async def test_qualification_skips_only_equal_durable_evidence_after_source_fencing(self):
+        captured=await self.h._store.async_load()
+        captured['counter_peak_evidence']={'synthetic':{'qualified':True}}
+        await self.h._store.async_save(captured)
+        record=CaptureRecord(self.drain,self.revision,captured)
+        with patch.object(self.h._store,'async_save',wraps=self.h._store.async_save) as save:
+            await record.async_save(captured)
+            save.assert_not_awaited()
+            self.revision+=1
+            with self.assertRaises(CaptureSuperseded):
+                await record.async_save(captured)
+            save.assert_not_awaited()
+
+    async def test_failed_qualification_save_never_changes_a_shared_snapshot(self):
+        captured=await self.h._store.async_load()
+        record=CaptureRecord(self.drain,self.revision,captured)
+        shared=await self.h._store.async_read()
+        before=deepcopy(shared)
+        captured['counter_peak_evidence']={'synthetic':{'qualified':True}}
+        with patch.object(self.h._store,'async_save',side_effect=OSError('synthetic disk failure')):
+            with self.assertRaises(OSError):
+                await record.async_save(captured)
+        self.assertEqual(shared,before)
+        self.assertEqual(await self.h._store.async_read(),before)
+
+    async def test_real_collector_keeps_shared_record_and_plan_private(self):
+        from test_heating_history import HeatingExchangeTests, source_fixture
+        fixture=HeatingExchangeTests('test_normal_owner_captures_recent_and_older_windows_without_overlap')
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        household=fixture.h
+        devices,mappings,rooms=source_fixture()
+        fixture.rig.options.update(rooms=rooms,device_control_mappings=mappings,
+                                   outdoor_temperature_entity='sensor.outdoors')
+        household._prepared_device_inventory.return_value=devices
+        household.capture_heating_history=AsyncMock(return_value=SimpleNamespace(
+            observations=[],probe_observations=[],diagnostics={}))
+        household._store=self.h._store
+        stored=await household._store.async_load()
+        stored['heating_history_sources']={'revision':'test','assignments':[]}
+        stored['optimisation_plan']={'commands':['retained-synthetic-command']}
+        await household._store.async_save(stored)
+        shared=await household._store.async_read()
+        before=deepcopy(shared)
+        household.client.submit_optimisation=AsyncMock(return_value={
+            'heating_observations_accepted':0,'heating_observations_accepted_by_source':[],
+            'heating_probe_observations_accepted':0})
+        drain=HeatingHistoryDrain(household,lambda:self.revision,self.errors.append,lambda _:False)
+        await drain.step()
+        self.assertEqual(shared,before)
+        self.assertTrue(household.capture_heating_history.await_count)
+        saved=await household._store.async_read()
+        self.assertEqual(saved['optimisation_plan'],before['optimisation_plan'])
+        self.assertIn('room_a',saved['heating_history_cursor']['rooms'])
 
     async def test_a_room_that_is_behind_is_drained_without_waiting_and_others_do_not_make_it_wait(self):
         """A room sending its history again from an earlier time is behind until it reaches the present."""

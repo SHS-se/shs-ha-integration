@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock
 from shs_core.native_configuration import native_options
-from shs_app.entities import project_modes
+from shs_app.entities import EntityContext, project_modes
 
 ROOT=Path(__file__).parents[2]/'custom_components/shs_energy'
 
@@ -32,6 +32,26 @@ class Record:
     async def async_save(self,value):self.stream.saved=deepcopy(value)
 
 class EntityProjectionTests(unittest.IsolatedAsyncioTestCase):
+    def test_modes_share_one_options_snapshot_and_the_next_pass_reads_changes(self):
+        devices = [{'key':str(i),'permission':{'controller_id':f'device:{i}','reason':None}} for i in range(21)]
+        options = {'device_modes':{'0':'controlling'}}
+        household = SimpleNamespace(controller=SimpleNamespace(status={}),
+            resolved_options=Mock(side_effect=lambda:deepcopy(options)),
+            binding_plan_for=Mock(return_value=(None,None)))
+        engine = SimpleNamespace(household=household,identity={'entry_id':'test'},
+            backends=SimpleNamespace(credentials=lambda:{}),mirror=None)
+        context = EntityContext(engine)
+        first = project_modes(context,devices)
+        household.resolved_options.assert_called_once_with()
+        snapshot = context.resolved_options()
+        self.assertTrue(all(call.args[1] is snapshot for call in household.binding_plan_for.call_args_list))
+        self.assertEqual(first['0']['mode'],'controlling')
+        options['device_modes']['0']='control_verification'
+        second = project_modes(EntityContext(engine),devices)
+        self.assertEqual(second['0']['mode'],'control_verification')
+        self.assertEqual(household.resolved_options.call_count,2)
+        self.assertEqual(first['0']['mode'],'controlling')
+
     async def test_catalogue_survives_app_and_ha_restart_with_unavailable_values(self):
         module=load('gateway_projection.py',dict(asyncio=asyncio,deepcopy=deepcopy,logging=logging,
             ir=Mock(),DOMAIN='shs_energy',DataUpdateCoordinator=Coordinator,GatewayRecord=Record))
