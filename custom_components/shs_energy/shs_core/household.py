@@ -167,6 +167,7 @@ from .heating_lineage import prepare_heating_counter_evidence, qualified_heating
 from .readings import daily_category_readings
 from .heating_history import (capture_heating_history, HeatingRoomBinding, HeatingHistoryCapture,
                               HeatingHistorySources, heating_history_sources, heating_history_window, heating_recent_window, accepted_heating_cursor, queue_probe_repair, next_probe_repair, probe_repair_windows)
+from .room_humidity import humidity_sensors, capture_room_humidity, accepted_humidity_cursor
 from .heating_lineage import validate_heating_lineage, heating_source_segments, heating_lineage_revision, matching_heating_assignments, with_room_thermometers
 from .room_thermometers import (present_key, wire as room_thermometer_wire, timeline as room_thermometer_timeline,
     changed_from as room_thermometers_changed_from, normalised as room_thermometer_lists,
@@ -4635,6 +4636,20 @@ class Household:
                     elif pending_heating_history is None:
                         # No configured heating sources remain to upload.
                         self._pipeline_error('heating_inputs', None)
+                room_humidity, pending_room_humidity = None, None
+                sensors = humidity_sensors(thermal_options.get("rooms"))
+                # Only once the website has said it stores humidity, and never
+                # on an exchange that answers a replan request.
+                if sensors and replan_request_id is None and stored.get("room_humidity_supported") is True:
+                    try:
+                        async with asyncio.timeout(4):
+                            room_humidity, pending_room_humidity = await capture_room_humidity(
+                                self.ports.history, stored.get("room_humidity_cursor"), sensors, complete_end)
+                    except (HouseholdReadError, ValueError, KeyError, TypeError, AttributeError, TimeoutError) as err:
+                        # Late or missing humidity is ordinary input: nothing is
+                        # reported, and the next exchange reads the same hours again.
+                        _LOGGER.debug("Room humidity unavailable: %s", err)
+                        room_humidity, pending_room_humidity = None, None
                 try:
                     pool_slots = (await self._pool_quarters(
                         thermal_options, thermal_start, complete_end
@@ -4769,6 +4784,7 @@ class Household:
                     device_inventory_complete=True,
                     heating_observations=heating_observations,
                     heating_probe_observations=heating_probe_observations,
+                    room_humidity=room_humidity,
                     replan_request_id=replan_request_id,
                     replan_recommendation=(replan_reason or "Integration configuration or controller conditions changed. Review the retained schedule and consider a manual replan.")
                         if force_plan and replan_request_id is None and execution_request is None else None,
@@ -4877,6 +4893,12 @@ class Household:
                     stored["optimisation_catch_up_pending"] = True
             if result.get("heating_power_peaks_supported") is True:
                 stored["heating_power_peaks_supported"] = True
+            if result.get("room_humidity_supported") is True:
+                stored["room_humidity_supported"] = True
+            # Hours the website did not confirm are simply read again next time.
+            accepted_humidity = accepted_humidity_cursor(result, room_humidity, pending_room_humidity)
+            if accepted_humidity is not None:
+                stored["room_humidity_cursor"] = accepted_humidity
             accepted_cursor = accepted_heating_cursor(result, heating_observations, pending_heating_history,
                 stored.get("heating_history_cursor"), probe_observations=heating_probe_observations)
             if accepted_cursor is not None:

@@ -34,10 +34,34 @@ The app checks the same conditions when saving (`save_room_humidity`). Saving a
 room's thermometer, from the room or from a heater, keeps its humidity sensor,
 and the reverse; a room entry is removed only when it names neither.
 
+## What is sent to the website
+
+Built 3 December 2026 (`shs_core/room_humidity.py`). The design, with the
+owner requirement behind each rule, is in the website repository:
+`docs/energy-optimisation/room-humidity.md`.
+
+- With the upload that carries the rooms' heating history, each room that
+  names a humidity sensor sends that sensor's hourly statistics from Home
+  Assistant: the hour's mean and its highest reading, in %. The list is
+  `room_humidity`; each entry is one room's run of consecutive hours.
+- Late or missing humidity is ordinary. An hour with no statistic is sent as
+  unknown. If the humidity cannot be read at all, the upload goes without it
+  and the same hours are read again next time. Nothing is reported as an
+  error, and heating history, planning and execution never wait for it.
+- A room's first upload carries its last 48 hours. After that the app sends
+  from the last hour the website confirmed, and 30 days of older history per
+  upload back to 400 days.
+- Changing or removing a room's humidity sensor starts that room again. No
+  other room is sent again.
+- Nothing is read or sent until the website has answered
+  `room_humidity_supported`, so an older website is never sent hours it would
+  drop.
+
+A renamed humidity sensor is followed like any other entity; see
+[entity renames](entity-renames.md). After a rename the room's humidity is
+sent again under the new name, which stores the same readings again.
+
 ## Not yet done
 
-Choosing the sensor does not yet send its readings to the website, and no
-planning or room model uses them. That needs a wire and website change, designed
-in the website repository's docs first. Until then the setting only records which
-sensor belongs to the room. A renamed humidity sensor is followed like any other
-entity; see [entity renames](entity-renames.md).
+No planning or room model uses the readings yet. The model change waits for a
+backtest the owner sees first; see the website design page.

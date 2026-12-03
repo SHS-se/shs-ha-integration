@@ -377,6 +377,7 @@ class ShsApiClient:
         device_inventory_complete: bool = False,
         heating_observations: list[dict[str, Any]] | None = None,
         heating_probe_observations: list[dict[str, Any]] | None = None,
+        room_humidity: list[dict[str, Any]] | None = None,
         replan_request_id: str | None = None,
         replan_recommendation: str | None = None,
         execution_replan: ExecutionReplan | None = None,
@@ -409,6 +410,9 @@ class ShsApiClient:
             body["heating_observations"] = heating_observations
         if heating_probe_observations is not None:
             body["heating_probe_observations"] = heating_probe_observations
+        # Each room's hourly humidity, for the rooms that name a humidity sensor.
+        if room_humidity:
+            body["room_humidity"] = room_humidity
         if thermal_slots:
             body["thermal_slots"] = thermal_slots
         if price_slots:
