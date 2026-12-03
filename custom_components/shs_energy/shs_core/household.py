@@ -2597,7 +2597,11 @@ class Household:
         """Calculate affected months, expanding to history after catalogue changes."""
         catalog = self.tariff_catalog
         if catalog is None:
-            return [], None, False
+            # Startup history and cloud status refresh run independently.
+            # Fetch the required input rather than marking this day's work
+            # successful before the status refresh has populated the cache.
+            catalog = await self.client.tariff()
+            validate_tariff_catalog(catalog)
         catalog_hash = self._catalog_hash(catalog)
         if catalog.get("configuration") is None:
             self.tariff_status = "missing_customer_input"

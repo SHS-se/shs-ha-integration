@@ -4,7 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import sys
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 sys.path.append(str(Path(__file__).parents[1] / 'custom_components' / 'shs_energy'))
 from shs_core.electricity_cost import grid_cost_history, electricity_cost_history
@@ -96,6 +96,29 @@ class ElectricityCostTests(unittest.TestCase):
 
 
 class DurableElectricityCostTests(unittest.IsolatedAsyncioTestCase):
+    async def test_startup_history_fetches_tariffs_before_status_cache_is_ready(self):
+        from household_fixture import Rig
+        household = Rig().household
+        household.client.tariff = AsyncMock(return_value=catalog(config(include_vat=True)))
+        household._hourly_grid_readings = AsyncMock(return_value=
+            hourly_readings(date(2026, 11, 1), date(2026, 12, 2)))
+        with patch('shs_core.household.datetime', wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026, 12, 3, 12, tzinfo=TZ)
+            calculations, _, attempted = await household._tariff_calculations(
+                {'grid_import': ['sensor.grid']}, 1, {})
+        self.assertTrue(attempted)
+        self.assertEqual(calculations[-1]['coverage_end'], '2026-12-02')
+        self.assertEqual(household._billing_grid_history[-1]['date'], '2026-12-02')
+        household.client.tariff.assert_awaited_once()
+
+    async def test_failed_startup_tariff_download_is_not_successful_empty_history(self):
+        from household_fixture import Rig
+        from shs_core.api import ShsApiError
+        household = Rig().household
+        household.client.tariff = AsyncMock(side_effect=ShsApiError('offline'))
+        with self.assertRaisesRegex(ShsApiError, 'offline'):
+            await household._tariff_calculations({'grid_import': ['sensor.grid']}, 1, {})
+
     async def test_local_costs_survive_failed_upload_and_restart(self):
         from household_fixture import Rig
         from shs_core.api import ShsApiError
