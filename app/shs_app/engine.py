@@ -42,6 +42,8 @@ from .sources import ObservationMirror, RemoteHistory
 from .upgrades import open_runtime_schema
 from .configuration import Configuration
 from .room_thermometers import RoomThermometers, room_probes
+from .entity_identities import EntityIdentities
+from shs_core import entity_renames
 from .backends import Backends, BackendChanged, BackendSetupError, URLS
 from shs_core.operating_modes import transfer_admissions
 from shs_core.api_contract import validate_server_contract
@@ -131,6 +133,9 @@ class AppEngine:
         self.consume_lock = asyncio.Lock()
         self.configuration = None
         self.room_thermometers = None
+        self.entity_identities = None
+        # The context and lost entities last asked about, so a deleted entity is asked about once per context.
+        self.rename_checked = None
         self.editor = ConfigurationEditor(self)
         self.record_stores = []
         self.backends = None
@@ -226,6 +231,9 @@ class AppEngine:
         await self.configuration.load(dict(snapshot['configuration']['configuration_authority'],
             options=snapshot['configuration']['options']),lambda:history.source('credentials',{}))
         await self.room_thermometers.load(self.configuration.options())
+        self.entity_identities = EntityIdentities(RecordStore(self.root/'entity_identities.json'))
+        self.record_stores.append(self.entity_identities.store)
+        await self.entity_identities.load()
         self.backends = Backends(self.root, self.identity)
         await self.backends.load(self.configuration.credentials())
         self.environment = self.backends.controlling
@@ -508,6 +516,63 @@ class AppEngine:
         except ConfigurationPending:
             self.scheduler.request('configuration_update')
 
+    async def follow_entity_renames(self):
+        """Rewrite the settings for entities renamed in Home Assistant. Never stops a projection.
+
+        A device's meter is its key in the settings and on the website, so its
+        rename is not followed; a notice names the device instead.
+        """
+        if self.entity_identities is None or self.configuration is None or not self.mirror.context:
+            return
+        checked = None
+        try:
+            context = self.mirror.context
+            options = self.configuration.options()
+            configured = configured_entity_ids(options)
+            known = await self.entity_identities.remember(configured, context.get('entity_registry_ids') or {})
+            lost = entity_renames.lost(known, configured, context.get('entity_ids') or ())
+            checked = (tuple(sorted(lost.items())), id(context))
+            if not lost or checked == self.rename_checked:
+                if not lost:
+                    self.note_renamed_meters({}, {})
+                return
+            current = await self.gateway.call('source', {'operation': 'entity_names',
+                                                         'body': {'registry_ids': sorted(set(lost.values()))}})
+            self.rename_checked = checked
+            keys = entity_renames.device_keys(options)
+            names = entity_renames.renames(lost, current)
+            self.note_renamed_meters({old: new for old, new in names.items() if old in keys}, context.get('entity_names') or {})
+            names = {old: new for old, new in names.items() if old not in keys}
+            if names:
+                rewritten = entity_renames.renamed(options, names)
+                if rewritten != options:
+                    await self.configuration.commit(self.configuration.revision, rewritten, uuid4().hex)
+                    logging.getLogger(__name__).info('Settings follow entities renamed in Home Assistant: %s', names)
+        except Exception as error:
+            # An older gateway does not offer the lookup; the entity then reads as missing, as before.
+            self.rename_checked = checked
+            logging.getLogger(__name__).warning('Renamed entities could not be followed: %s', error)
+
+    def note_renamed_meters(self, meters, entity_names):
+        """A notice for each device whose meter Home Assistant renamed."""
+        changed = False
+        for key in [key for key in self.operation_errors if key.startswith('renamed_meter:')]:
+            if key.removeprefix('renamed_meter:') not in meters:
+                self.operation_errors.pop(key)
+                changed = True
+        for old, new in meters.items():
+            name = entity_names.get(new) or new
+            item = dict(key='app:renamed_meter:'+old, stage='configuration', severity='warning',
+                title=f'{name}: its energy meter was renamed',
+                detail=f'Home Assistant renamed {old} to {new}. The meter is this device\'s identity in SHS, so its settings were not moved to the new name.',
+                next_step=f'Rename {new} back to {old} in Home Assistant to keep the device as it was.',
+                fix={'kind': 'entity', 'entity_id': new})
+            if self.operation_errors.get('renamed_meter:'+old) != item:
+                self.operation_errors['renamed_meter:'+old] = item
+                changed = True
+        if changed:
+            self.wake_projection.set()
+
     async def tend_room_thermometers(self):
         """Follow renamed thermometers and note ones Home Assistant moved to another room. Never stops a projection."""
         if self.room_thermometers is None or self.configuration is None:
@@ -528,6 +593,7 @@ class AppEngine:
 
     @profiled('projection')
     async def project(self):
+        await self.follow_entity_renames()
         await self.tend_room_thermometers()
         try:
             h = self.household

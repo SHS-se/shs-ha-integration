@@ -562,6 +562,50 @@ class MetadataTests(unittest.IsolatedAsyncioTestCase):
         await self.tasks.pop()
         self.assertEqual(self.source.last_context['entity_registry_ids'], {'sensor.synthetic_bedroom_air': 'registry-air'})
 
+    async def test_each_configured_entitys_permanent_id_reaches_the_app_and_its_new_name_is_found(self):
+        """Synthetic entities. Any entity the settings name is followed through a rename by this ID."""
+        states = {'switch.synthetic_heater': {}, 'sensor.synthetic_power': {'device_class': 'power'}}
+        identities = {'switch.synthetic_heater': 'registry-heater', 'sensor.synthetic_power': 'registry-power',
+                      'sensor.synthetic_unconfigured': 'registry-other'}
+        self.hass.states.async_all = lambda: [SimpleNamespace(entity_id=entity, attributes=attributes) for entity, attributes in states.items()]
+        er = self.source.request.__globals__['er']
+        registry = er.async_get(self.hass)
+        registry.async_get = lambda entity: SimpleNamespace(id=identities[entity], platform='synthetic') if entity in identities else None
+        self.source.sources = lambda: {'switch.synthetic_heater', 'sensor.synthetic_power', 'sensor.synthetic_missing'}
+        self.hass.fire(REGISTRY_UPDATED, action='update', entity_id='switch.synthetic_heater')
+        await self.tasks.pop()
+        self.assertEqual(self.source.last_context['entity_registry_ids'],
+                         {'switch.synthetic_heater': 'registry-heater', 'sensor.synthetic_power': 'registry-power'})
+        by_identity = {'registry-heater': 'switch.synthetic_office_heater'}
+        resolve = getattr(er, 'async_resolve_entity_id', None)
+        er.async_resolve_entity_id = lambda registry, reference: by_identity.get(reference)
+        try:
+            self.assertEqual(await self.source.request('entity_names', {'registry_ids': ['registry-heater', 'registry-gone']}),
+                             {'registry-heater': 'switch.synthetic_office_heater'})
+            with self.assertRaises(ValueError):
+                await self.source.request('entity_names', {'registry_ids': 'registry-heater'})
+        finally:
+            if resolve is None:
+                del er.async_resolve_entity_id
+            else:
+                er.async_resolve_entity_id = resolve
+
+    async def test_a_renamed_control_keeps_shs_s_captured_setting_before_the_new_context_settles(self):
+        """Synthetic entities. Only the name changes: nothing is commanded or handed back."""
+        from shs_core.device_ownership import DeviceOwnership
+        saved = []
+        ownership = DeviceOwnership(SimpleNamespace(async_save=AsyncMock(side_effect=lambda value: saved.append(deepcopy(value)))))
+        ownership.records['pool'] = {'originals': {'switch.synthetic_pump': 'off'},
+                                     'options': {'pool_pump_entity': 'switch.synthetic_pump'}}
+        self.physical.ownership = ownership
+        self.hass.fire(REGISTRY_UPDATED, action='update', entity_id='switch.synthetic_pool_pump', old_entity_id='switch.synthetic_pump')
+        self.assertTrue(self.service.configuration_pending)
+        await self.tasks.pop()
+        self.assertEqual(ownership.records['pool'], {'originals': {'switch.synthetic_pool_pump': 'off'},
+                                                     'options': {'pool_pump_entity': 'switch.synthetic_pool_pump'}})
+        self.assertEqual(saved[-1]['records'], ownership.records)
+        self.assertFalse(self.calls)
+
     async def test_each_temperature_sensors_device_and_whether_it_is_diagnostic_reach_the_app(self):
         """Synthetic sensors. A thermometer's own chip temperature is not a second thermometer for its room."""
         states = {'sensor.synthetic_air': {'device_class': 'temperature'}, 'sensor.synthetic_air_chip': {'device_class': 'temperature'},

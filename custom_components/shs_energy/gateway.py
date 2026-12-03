@@ -166,9 +166,10 @@ class HomeAssistantSource:
                       timezone=h.config.time_zone, temperature_unit=h.config.units.temperature_unit),
             observed_entities=sorted(entities), entity_ids=[s.entity_id for s in h.states.async_all()], entity_names=entity_display_name_by_id(h),
             area_names=area_name_by_id(h), entity_areas=entity_area_id_by_id(h),
-            # Home Assistant's permanent ID of each temperature sensor, so a room's
-            # thermometer is followed through a rename of its entity.
-            entity_registry_ids={entity:identity for entity, entry in thermometers.items() if (identity:=getattr(entry, 'id', None))},
+            # Home Assistant's permanent ID of each temperature sensor and of each
+            # entity the settings name, so the app follows a rename of any of them.
+            entity_registry_ids={entity:identity for entity, entry in {**{entity: registry.async_get(entity) for entity in sorted(entities)},
+                **thermometers}.items() if entry is not None and (identity:=getattr(entry, 'id', None))},
             # Which physical device each temperature sensor is part of, and which
             # of them Home Assistant marks as diagnostic: a device's own internal
             # temperature. A room's further thermometers must be other devices
@@ -269,6 +270,23 @@ class HomeAssistantSource:
     def invalidate(self):
         self.service.invalidate_configuration()
 
+    async def follow_rename(self, old, new):
+        """Keep SHS's captured device settings with an entity Home Assistant renamed.
+
+        Without this, a device SHS controls would keep its baseline under a name
+        that no longer exists and its commands could not be checked against it.
+        Only names change; nothing is released or commanded.
+        """
+        physical = self.service.physical
+        if physical is None:
+            return
+        try:
+            async with physical.lock:
+                if await physical.ownership.follow_renames({old: new}):
+                    _LOGGER.info('SHS captured device settings follow %s renamed to %s', old, new)
+        except Exception:
+            _LOGGER.exception('SHS could not follow the rename of %s to %s in its captured device settings', old, new)
+
     async def capture_configuration(self):
         # Retire ownership before acknowledging the new mode, even if the next
         # edit returns the device to Controlling before the app evaluates it.
@@ -313,7 +331,8 @@ class HomeAssistantSource:
             'planning_device_draws':{'mappings'}, 'vehicle_readiness':set(),
             'configure':{'expected_revision','revision','options','digest'},
             'statistics':{'start','end','entities','period','units','kinds'},
-            'states':{'start','end','entities','with_attributes'}, 'forecast':{'entity'}}
+            'states':{'start','end','entities','with_attributes'}, 'forecast':{'entity'},
+            'entity_names':{'registry_ids'}}
         if operation == 'battery_capacity' and type(body) is dict and set(body) == {'charge_run'}:
             published = body['charge_run']
             if (type(published) is not dict or set(published) != {'run', 'want_w'}
@@ -330,6 +349,13 @@ class HomeAssistantSource:
             return dict(self.entry.data)
         if operation == 'vehicle_readiness':
             return await self.service.stream.call('load_record', 'ev_readiness')
+        if operation == 'entity_names':
+            # The entity that now has each permanent ID, for the app to follow a rename.
+            if not isinstance(body['registry_ids'], list) or any(not isinstance(item, str) for item in body['registry_ids']):
+                raise ValueError('Invalid registry IDs')
+            registry = er.async_get(self.hass)
+            return {identity: entity for identity in body['registry_ids']
+                    if (entity := er.async_resolve_entity_id(registry, identity)) and entity != identity}
         if operation == 'probe_sources':
             if not isinstance(body['entities'], list) or any(not isinstance(entity, str) for entity in body['entities']):
                 raise ValueError('Invalid probe source entities')
@@ -2377,11 +2403,19 @@ class HomeAssistantSource:
         def metadata_changed(event):
             if self.closed:
                 return
+            old, new = event.data.get('old_entity_id'), event.data.get('entity_id')
+            rename = ((old, new) if event.event_type == er.EVENT_ENTITY_REGISTRY_UPDATED
+                      and event.data.get('action') == 'update' and old and new and old != new else None)
             self.collect_power_history()
-            if self.metadata_unchanged():
+            if rename is None and self.metadata_unchanged():
                 return
             self.service.invalidate_context()
-            self.entry.async_create_background_task(self.hass, self.refresh_configuration(), name='shs_gateway_configuration')
+            async def refresh():
+                # Captured settings take the new name before the new context settles.
+                if rename is not None:
+                    await self.follow_rename(*rename)
+                await self.refresh_configuration()
+            self.entry.async_create_background_task(self.hass, refresh(), name='shs_gateway_configuration')
         @callback
         def group_changed(change, entry):
             if entry.domain == 'group':

@@ -344,6 +344,73 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(engine.configuration.options(), expected)
         self.assertFalse(self.native_calls, 'Changing an observation never commands a heater')
 
+    async def test_settings_follow_any_entity_home_assistant_renamed_but_not_a_devices_meter(self):
+        """Synthetic entities. A rename is followed by Home Assistant's permanent ID, also after a restart."""
+        engine = self.engine()
+        await engine.load()
+        await engine.activate()
+        outdoor, humidity, meter = 'sensor.synthetic_outdoor', 'sensor.synthetic_humidity', 'sensor.synthetic_heater_energy'
+        options = {**engine.configuration.options(), 'outdoor_temperature_entity': outdoor,
+                   'rooms': {'synthetic_room': {'humidity_entity_id': humidity}},
+                   'device_modes': {meter: 'monitoring'}}
+        await engine.configuration.commit(engine.configuration.revision, options, 'synthetic-rename-setup')
+        identities = {outdoor: 'registry-outdoor', humidity: 'registry-humidity', meter: 'registry-meter'}
+        engine.mirror.context = {**engine.mirror.context, 'entity_ids': sorted(identities), 'entity_registry_ids': dict(identities),
+                                 'entity_names': {}}
+        await engine.follow_entity_renames()
+        self.assertEqual(engine.entity_identities.current(), identities)
+        asked = []
+        request = self.service.source.request
+
+        async def renamed(operation, body):
+            if operation == 'entity_names':
+                asked.append(body['registry_ids'])
+                return {'registry-outdoor': 'sensor.synthetic_garden', 'registry-humidity': 'sensor.synthetic_bath_humidity',
+                        'registry-meter': 'sensor.synthetic_office_heater_energy'}
+            return await request(operation, body)
+
+        self.service.source.request = renamed
+        # The app learns of the renames after a restart: the IDs were kept.
+        from shs_app.entity_identities import EntityIdentities
+        engine.entity_identities = EntityIdentities(engine.entity_identities.store)
+        await engine.entity_identities.load()
+        self.assertEqual(engine.entity_identities.current(), identities)
+        current = ['sensor.synthetic_garden', 'sensor.synthetic_bath_humidity', 'sensor.synthetic_office_heater_energy']
+        engine.mirror.context = {**engine.mirror.context, 'entity_ids': current,
+            'entity_registry_ids': dict(zip(current, ('registry-outdoor', 'registry-humidity', 'registry-meter'))),
+            'entity_names': {'sensor.synthetic_office_heater_energy': 'Office heater energy'}}
+        await engine.follow_entity_renames()
+        options = engine.configuration.options()
+        self.assertEqual(options['outdoor_temperature_entity'], 'sensor.synthetic_garden')
+        self.assertEqual(options['rooms'], {'synthetic_room': {'humidity_entity_id': 'sensor.synthetic_bath_humidity'}})
+        # A device's meter is its identity: kept, with a notice that names the device.
+        self.assertEqual(options['device_modes'], {meter: 'monitoring'})
+        notice = engine.operation_errors['renamed_meter:'+meter]
+        self.assertIn('Office heater energy', notice['title'])
+        self.assertIn('sensor.synthetic_office_heater_energy', notice['detail'])
+        self.assertEqual(asked[0], ['registry-humidity', 'registry-meter', 'registry-outdoor'])
+        # The meter alone is left; it is not asked about again for the same context.
+        await engine.follow_entity_renames()
+        await engine.follow_entity_renames()
+        self.assertEqual(asked[1:], [['registry-meter']])
+        self.assertIn('renamed_meter:'+meter, engine.operation_errors)
+        self.assertEqual(engine.entity_identities.current(), {'sensor.synthetic_garden': 'registry-outdoor',
+            'sensor.synthetic_bath_humidity': 'registry-humidity', meter: 'registry-meter'})
+        self.assertFalse(self.native_calls, 'Following a rename never commands a device')
+
+    async def test_a_rename_lookup_the_gateway_does_not_offer_does_not_stop_the_projection(self):
+        engine = self.engine()
+        await engine.load()
+        await engine.activate()
+        options = {**engine.configuration.options(), 'outdoor_temperature_entity': 'sensor.synthetic_outdoor'}
+        await engine.configuration.commit(engine.configuration.revision, options, 'synthetic-old-gateway')
+        engine.mirror.context = {**engine.mirror.context, 'entity_ids': ['sensor.synthetic_outdoor'],
+                                 'entity_registry_ids': {'sensor.synthetic_outdoor': 'registry-outdoor'}}
+        await engine.follow_entity_renames()
+        engine.mirror.context = {**engine.mirror.context, 'entity_ids': [], 'entity_registry_ids': {}}
+        await engine.follow_entity_renames()  # The fixture gateway refuses the unknown request.
+        self.assertEqual(engine.configuration.options()['outdoor_temperature_entity'], 'sensor.synthetic_outdoor')
+
     async def test_a_rooms_humidity_sensor_is_optional_and_kept_beside_its_thermometer(self):
         from aiohttp.test_utils import TestClient, TestServer
         from shs_app.server import create_app

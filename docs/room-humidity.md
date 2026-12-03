@@ -39,5 +39,5 @@ and the reverse; a room entry is removed only when it names neither.
 Choosing the sensor does not yet send its readings to the website, and no
 planning or room model uses them. That needs a wire and website change, designed
 in the website repository's docs first. Until then the setting only records which
-sensor belongs to the room. A renamed humidity entity is not followed as a
-renamed thermometer is.
+sensor belongs to the room. A renamed humidity sensor is followed like any other
+entity; see [entity renames](entity-renames.md).
