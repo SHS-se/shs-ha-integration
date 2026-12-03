@@ -213,6 +213,7 @@ from .supplier import (
     supplier_price_forecast,
     validate_supplier_prices,
 )
+from .electricity_cost import grid_cost_history, electricity_cost_history
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -299,6 +300,8 @@ class Household:
         self.last_price_error: str | None = None
         self.last_calculation_error: str | None = None
         self.latest_calculation: dict[str, Any] | None = None
+        self.electricity_cost_history: list[dict[str, Any]] = []
+        self._billing_grid_history: list[dict[str, Any]] = []
         self.optimisation_plan: dict[str, Any] | None = None
         self._run_summaries: dict[str, tuple] = {}
         self._plan_contract = PlanContractCache(lambda: self.optimisation_plan)
@@ -2630,6 +2633,10 @@ class Household:
         else:
             first_affected = yesterday - timedelta(days=max(1, days_back) - 1)
         query_start_date = date(first_affected.year, first_affected.month, 1)
+        # Billing graphs need the previous month even after the monthly reset.
+        previous_month = yesterday.replace(day=1) - timedelta(days=1)
+        query_start_date = max(first_published.replace(day=1),
+                               min(query_start_date, previous_month.replace(day=1)))
         query_start = datetime.combine(query_start_date, time.min, tariff_tz)
         query_end = datetime.combine(yesterday + timedelta(days=1), time.min, tariff_tz)
         readings = await self._hourly_grid_readings(
@@ -2677,6 +2684,13 @@ class Household:
             self.latest_calculation = max(
                 calculations, key=lambda value: value["billing_month"]
             )
+        # Presentation uses the same tariff engine and recorder read as upload.
+        # A billing problem must never interrupt planning or device execution.
+        try:
+            self._billing_grid_history = grid_cost_history(catalog, readings)
+        except TariffError as err:
+            self._billing_grid_history = []
+            _LOGGER.warning("Billing grid history could not be calculated: %s", err)
         return calculations, catalog_hash, True
 
     async def async_push_days(self, days_back: int) -> None:
@@ -2698,6 +2712,9 @@ class Household:
     async def _collect_and_push(self, days_back: int) -> None:
         """Aggregate the recorder, calculate, and upload in one pass."""
         stored = await self._store.async_load() or {}
+        if not self.electricity_cost_history:
+            self.electricity_cost_history = stored.get("electricity_cost_history", [])
+        self._billing_grid_history = []
         entities_by_category = self._configured_entities()
         daily_entities_by_category = {
             category: entities_by_category[category] for category in CATEGORIES
@@ -2751,6 +2768,13 @@ class Household:
         else:
             self._pipeline_error('history_pricing', None)
         self.supplier_cost_days = len(supplier_costs)
+        if self._billing_grid_history and supplier_costs_completed:
+            self.electricity_cost_history = electricity_cost_history(
+                self._billing_grid_history, supplier_costs, self.ports.home().timezone
+            )
+            stored["electricity_cost_history"] = self.electricity_cost_history
+            # Local billing remains durable when the cloud upload fails.
+            await self._store.async_save(stored)
         if not readings and not calculations and not supplier_costs:
             if tariff_attempted and catalog_hash:
                 stored["tariff_catalog_hash"] = catalog_hash

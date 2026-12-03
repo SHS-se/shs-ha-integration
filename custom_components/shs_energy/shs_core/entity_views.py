@@ -393,6 +393,32 @@ class ShsCurrentGridCostSensor(ShsBaseSensor):
         components = self.coordinator.latest_display_components
         return {'billing_month': calculation.get('billing_month'), 'coverage_start': calculation.get('coverage_start'), 'coverage_end': calculation.get('coverage_end'), 'is_complete': calculation.get('is_complete'), 'missing_days': calculation.get('missing_days'), 'grid_import_kwh': calculation.get('grid_import_kwh'), 'grid_export_kwh': calculation.get('grid_export_kwh'), 'peak_demand_kw': calculation.get('peak_demand_kw'), 'tariff_revisions': calculation.get('tariff_revisions'), 'amount_sek_ex_vat': _sum_field(components, 'amount_sek_ex_vat'), 'vat_amount_sek': _sum_field(components, 'vat_amount_sek'), 'how_this_is_calculated': [_explain(value) for value in components], 'components': components}
 
+class ShsVariableElectricityCostSensor(ShsBaseSensor):
+    """Supplier plus variable grid charges, excluding fixed monthly fees."""
+    _attr_name = 'Variable electricity cost'
+    _attr_device_class = 'monetary'
+    _attr_native_unit_of_measurement = 'SEK'
+    _attr_state_class = 'total'
+    _attr_entity_category = None
+    _attr_suggested_display_precision = 2
+
+    def __init__(self, coordinator):
+        super().__init__(coordinator)
+        self._attr_unique_id = f'{coordinator.entry.entry_id}_variable_electricity_cost'
+
+    @property
+    def native_value(self):
+        history = self.coordinator.electricity_cost_history
+        return history[-1]['variable_cost_sek'] if history else None
+
+    @property
+    def extra_state_attributes(self):
+        history = self.coordinator.electricity_cost_history
+        return {**(history[-1] if history else {}), 'history': history,
+                'includes': 'Supplier energy, variable grid charges, energy tax, VAT and export credits',
+                'excludes': 'Fixed grid and supplier subscription fees'}
+
+
 class ShsControllerSensor(ShsBaseSensor):
     """Local execution status; command acknowledgement is not physical power."""
 

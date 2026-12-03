@@ -35,7 +35,7 @@ class EntityContext:
 def project_entities(engine,devices):
     context=EntityContext(engine)
     sensors=[cls(context) for cls in (views.ShsSubscriptionSensor,views.ShsTariffStatusSensor,views.ShsGridOperatorSensor,
-        views.ShsCurrentGridCostSensor,views.ShsLastPushSensor,views.ShsOptimisationStatusSensor,views.ShsReactiveSurplusSensor)]
+        views.ShsCurrentGridCostSensor,views.ShsVariableElectricityCostSensor,views.ShsLastPushSensor,views.ShsOptimisationStatusSensor,views.ShsReactiveSurplusSensor)]
     sensors += [cls(context,direction) for cls in (views.ShsGridPriceSensor,views.ShsTotalPriceSensor) for direction in ('import','export')]
     sensors += [views.ShsPlanRequestSensor(context,device) for device in ('boiler','pool','ev')]
     sensors += [views.ShsEvPlanCurrentSensor(context)]
