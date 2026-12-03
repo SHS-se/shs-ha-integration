@@ -300,6 +300,14 @@ class CurrentConfigurationTests(unittest.TestCase):
         self.assertEqual(resolve_configuration(removed)['device_control_mappings']['b']['temperature_entity_id'], 'sensor.new')
         self.assertEqual(migrate_options(saved), (saved, False))
 
+    def test_a_heater_save_keeps_its_rooms_humidity_sensor(self):
+        current = {'rooms': {'office': {'temperature_entity_id': 'sensor.old', 'humidity_entity_id': 'sensor.office_humidity'}}}
+        saved = save(current, 'a', {'control_type': 'setpoint', 'actuator_entity_ids': ['climate.a'],
+                                    'temperature_entity_id': 'sensor.new', 'room_area_id': 'office'})
+        self.assertEqual(saved['rooms']['office'], {'temperature_entity_id': 'sensor.new', 'humidity_entity_id': 'sensor.office_humidity'})
+        self.assertEqual(current['rooms']['office']['temperature_entity_id'], 'sensor.old')
+        self.assertEqual(migrate_options(saved), (saved, False))
+
     def test_invalid_device_save_is_atomic(self):
         current = {'rooms': {'office': {'temperature_entity_id': 'sensor.old'}}}
         before = deepcopy(current)

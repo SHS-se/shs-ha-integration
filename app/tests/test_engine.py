@@ -344,6 +344,77 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(engine.configuration.options(), expected)
         self.assertFalse(self.native_calls, 'Changing an observation never commands a heater')
 
+    async def test_a_rooms_humidity_sensor_is_optional_and_kept_beside_its_thermometer(self):
+        from aiohttp.test_utils import TestClient, TestServer
+        from shs_app.server import create_app
+        from unittest.mock import AsyncMock
+
+        engine = self.engine()
+        await engine.load()
+        await engine.activate()
+        engine.gateway.connected['contract'] = {'companion_version': 'companion'}
+        dashboard = self.dashboard(engine)
+        room, air, other_air = 'synthetic_room', 'sensor.synthetic_air', 'sensor.synthetic_other_air'
+        damp, elsewhere = 'sensor.synthetic_humidity', 'sensor.synthetic_hall_humidity'
+        self.context['area_names'][room] = 'Synthetic room'
+        self.context['area_names']['synthetic_hall'] = 'Synthetic hall'
+        for entity, area in ((air, room), (other_air, room), (damp, room), (elsewhere, 'synthetic_hall')):
+            self.context['entity_areas'][entity] = area
+            self.context['entity_names'][entity] = entity
+            self.context['entity_ids'].append(entity)
+        request = self.service.source.request
+        temperature = {'unit_of_measurement': '°C', 'device_class': 'temperature', 'state_class': 'measurement'}
+        humidity = {'unit_of_measurement': '%', 'device_class': 'humidity', 'state_class': 'measurement'}
+
+        async def catalog(operation, body):
+            if operation == 'catalog':
+                return dict(context=self.context, states={entity: {
+                    'entity_id': entity, 'state': '50', 'last_updated': datetime.now(timezone.utc).isoformat(),
+                    'attributes': attributes,
+                } for entity, attributes in ((air, temperature), (other_air, temperature), (damp, humidity), (elsewhere, humidity))},
+                    preferences={}, meter_areas={})
+            return await request(operation, body)
+
+        self.service.source.request = catalog
+        before = {**engine.configuration.options(), 'rooms': {room: {'temperature_entity_id': air}}}
+        await engine.configuration.commit(engine.configuration.revision, before, 'synthetic-humidity-setup')
+        await engine.editor.view()
+        revision = engine.configuration.revision
+        body = {'expected_revision': revision, 'request_id': 'synthetic-humidity-save',
+                'room_key': room, 'humidity_entity_id': damp}
+        with patch.object(engine, 'cloud_job', AsyncMock()):
+            async with TestClient(TestServer(create_app(dashboard, self.root, trusted_peer='127.0.0.1'))) as client:
+                # A thermometer, or a humidity sensor in another room, is not the room's humidity.
+                for wrong in (other_air, elsewhere):
+                    response = await client.post('/api/configuration/save_room_humidity',
+                                                 json={**body, 'request_id': 'wrong-' + wrong, 'humidity_entity_id': wrong})
+                    refused = await response.json()
+                    self.assertEqual(response.status, 409, refused)
+                    self.assertIn('humidity sensor in this room', refused['field_errors']['humidity_entity_id'][0])
+                self.assertEqual(engine.configuration.revision, revision)
+                response = await client.post('/api/configuration/save_room_humidity', json=body)
+                self.assertEqual(response.status, 200, await response.json())
+                self.assertEqual(engine.configuration.options()['rooms'][room],
+                                 {'temperature_entity_id': air, 'humidity_entity_id': damp})
+                # Changing the thermometer keeps the humidity sensor, and the reverse.
+                response = await client.post('/api/configuration/save_room_probe', json={
+                    'expected_revision': revision + 1, 'request_id': 'synthetic-probe-change',
+                    'room_key': room, 'temperature_entity_id': other_air})
+                self.assertEqual(response.status, 200, await response.json())
+                self.assertEqual(engine.configuration.options()['rooms'][room],
+                                 {'temperature_entity_id': other_air, 'humidity_entity_id': damp})
+                response = await client.post('/api/configuration/save_room_probe', json={
+                    'expected_revision': revision + 2, 'request_id': 'synthetic-probe-clear',
+                    'room_key': room, 'temperature_entity_id': ''})
+                self.assertEqual(response.status, 200, await response.json())
+                self.assertEqual(engine.configuration.options()['rooms'][room], {'humidity_entity_id': damp})
+                # Clearing the humidity sensor leaves nothing behind for the room.
+                response = await client.post('/api/configuration/save_room_humidity', json={
+                    **body, 'expected_revision': revision + 3, 'request_id': 'synthetic-humidity-clear', 'humidity_entity_id': ''})
+                self.assertEqual(response.status, 200, await response.json())
+                self.assertNotIn(room, engine.configuration.options().get('rooms', {}))
+        self.assertFalse(self.native_calls, 'Choosing an observation never commands a heater')
+
     async def test_a_rooms_further_thermometers_are_added_and_removed_beside_the_settings(self):
         from aiohttp.test_utils import TestClient, TestServer
         from shs_app.server import create_app

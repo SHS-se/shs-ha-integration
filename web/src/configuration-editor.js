@@ -782,6 +782,13 @@ class ShsEnergyConfigPanel extends HTMLElement {
       this._groupDraft = {room: element.dataset.roomKey, source: element.value};
       return;
     }
+    if (element.dataset.roomHumidity !== undefined) {
+      this._humidityDraft = {room: element.dataset.roomKey, source: element.value, revision: this._data.revision};
+      this._humidityError = null;
+      this._render();
+      this.shadowRoot.querySelector("[data-room-humidity]")?.focus();
+      return;
+    }
     if (element.dataset.standaloneProbe !== undefined) {
       const room = element.dataset.roomKey;
       this._standaloneProbeDraft = {room, source: element.value, revision: this._data.revision};
@@ -898,8 +905,20 @@ class ShsEnergyConfigPanel extends HTMLElement {
       group?.scrollIntoView({block: "center"});
       (group?.querySelector("[data-group-thermometer]") || group?.querySelector("h4"))?.focus();
     }
+    else if (action === "open-room-humidity") {
+      this._doorwayForm = null;
+      this._selectedRoom = button.dataset.roomKey;
+      this._tab = "rooms";
+      this._render();
+      const panel = this.shadowRoot.querySelector("[data-room-humidity-panel]");
+      panel?.scrollIntoView({block: "center"});
+      panel?.querySelector("[data-room-humidity]")?.focus();
+    }
     else if (action === "save-room-probe") {
       void this._saveRoomProbe(button.dataset.roomKey);
+    }
+    else if (action === "save-room-humidity") {
+      void this._saveRoomHumidity(button.dataset.roomKey);
     }
     else if (action === "redate-room-thermometer" || action === "remove-room-thermometer") {
       void this._changeRoomThermometer(action.replaceAll("-", "_"), button.dataset.roomKey, Number(button.dataset.index));
@@ -1439,6 +1458,13 @@ class ShsEnergyConfigPanel extends HTMLElement {
           const room = device ? this._deviceRoom(device) : "";
           if (room) optional.push(`<button class="text" data-action="open-room-group" data-room-key="${this._escape(room)}">Add another room thermometer</button>`);
         }
+        // The room's humidity sensor belongs to the room too, and is reached from here.
+        if (scope === "mapping" && field.key === "temperature_entity_id") {
+          const device = (this._data.devices || []).find(item => item.key === deviceKey);
+          const room = device ? this._deviceRoom(device) : "";
+          const set = room && this._data.configuration?.rooms?.[room]?.humidity_entity_id;
+          if (room) optional.push(`<button class="text" data-action="open-room-humidity" data-room-key="${this._escape(room)}">${set ? "Change room humidity sensor" : "Add room humidity sensor"}</button>`);
+        }
       }
     }
     return `<div class="field-grid">${visible.join("")}</div>${optional.length ? `<details class="compact" data-open-key="optional:${this._escape(scope + deviceKey + fields[0]?.key)}"><summary>Add a setting</summary>${optional.join("")}</details>` : ""}`;
@@ -1749,6 +1775,7 @@ class ShsEnergyConfigPanel extends HTMLElement {
             : this._renderStandaloneRoomProbe(room, probe)}
           ${this._renderRoomThermometers(room)}
           ${this._renderRoomGroup(room, probe)}</div>
+          ${this._renderRoomHumidity(room)}
           ${this._renderRoomConnections(room, rooms)}
           <div class="workspace-panel"><h3>Devices</h3>
           ${devices.length ? devices.map(device => `<button type="button" class="text" data-action="edit-device" data-device-key="${this._escape(device.key)}">${this._escape(device.name)}</button>`).join("") : "<p>No SHS devices in this room.</p>"}</div>`
@@ -1774,6 +1801,51 @@ class ShsEnergyConfigPanel extends HTMLElement {
       ${error ? `<p id="room-probe-error" role="alert">${this._escape(error)}</p>` : ""}
       <button type="button" class="primary" data-action="save-room-probe" data-room-key="${this._escape(room)}"
         ${this._saving || current === (probe || "") ? "disabled" : ""}>Save probe</button>`;
+  }
+
+  // Optional. Kept with the room's settings.
+  _renderRoomHumidity(room) {
+    const saved = this._data.configuration?.rooms?.[room]?.humidity_entity_id || "";
+    const choices = (this._data.entities || []).filter(entity => entity.area_id === room &&
+      entity.domain === "sensor" && entity.device_class === "humidity" &&
+      entity.state_class === "measurement" && entity.unit === "%");
+    const current = this._humidityDraft?.room === room ? this._humidityDraft.source : saved;
+    const error = this._humidityError?.room === room ? this._humidityError.message : "";
+    const selected = choice => choice === current ? "selected" : "";
+    return `<div class="workspace-panel" data-room-humidity-panel="${this._escape(room)}"><h3>Humidity</h3>
+      <p>Optional. Choose this room's humidity sensor where moisture comes and goes with heat or air: a bathroom, where a shower warms the room as well as wetting the air, or a room whose door to a warmer, damper room is sometimes closed, which the humidity shows. Leave it empty where neither happens.</p>
+      ${choices.length || saved ? `<div class="field"><label>Room humidity sensor
+        <select data-room-humidity data-room-key="${this._escape(room)}" ${error ? 'aria-invalid="true" aria-describedby="room-humidity-error"' : ""}>
+          <option value="">No humidity sensor</option>
+          ${saved && !choices.some(item => item.entity_id === saved) ? `<option value="${this._escape(saved)}" ${selected(saved)}>${this._escape(saved)} · Unavailable</option>` : ""}
+          ${choices.map(entity => `<option value="${this._escape(entity.entity_id)}" ${selected(entity.entity_id)}>${this._escape(entity.name)} · ${this._escape(entity.entity_id)}</option>`).join("")}
+        </select></label></div>
+        ${error ? `<p id="room-humidity-error" role="alert">${this._escape(error)}</p>` : ""}
+        <button type="button" class="primary" data-action="save-room-humidity" data-room-key="${this._escape(room)}"
+          ${this._saving || current === saved ? "disabled" : ""}>Save humidity sensor</button>`
+        : "<p>Home Assistant has no humidity sensor in this room.</p>"}</div>`;
+  }
+
+  async _saveRoomHumidity(room) {
+    const draft = this._humidityDraft;
+    if (this._saving || draft?.room !== room) return;
+    this._saving = true;
+    this._pollRevision = (this._pollRevision || 0) + 1;
+    this._humidityError = null;
+    this._render();
+    try {
+      const data = await this._request({action: "save_room_humidity", config_entry: this._entryId,
+        expected_revision: draft.revision, room_key: room, humidity_entity_id: draft.source});
+      this._humidityDraft = null;
+      this._mergePanel(data);
+      this._acceptRefresh(data);
+    } catch (error) {
+      this._humidityError = {room, message: error.field_errors?.humidity_entity_id?.[0] || this._errorMessage(error)};
+    } finally {
+      this._saving = false;
+      this._render();
+      this.shadowRoot.querySelector("[data-room-humidity]")?.focus();
+    }
   }
 
   _localInput(value) {
