@@ -998,6 +998,17 @@ class DeviceOperations:
             raise ControlObservationError(str(error), entity,
                 'Check the thermostat’s room temperature and heating state.') from error
 
+    def controlled_room_temperature(self, options, room, plan):
+        from .room_targets import current_room_temperature
+        entity = (options.get('rooms', {}).get(room) or {}).get('temperature_entity_id')
+        if not entity:
+            raise ControlPlanError('Select the room temperature sensor in the room settings')
+        try:
+            return current_room_temperature(entity, self.observed_state, self.inputs.temperature_unit(), plan.get('room_group'))
+        except (AttributeError, TypeError, ValueError) as error:
+            raise ControlObservationError(str(error), entity,
+                'Check the configured room thermometer group; existing settings are retained.', unavailable=True) from error
+
     async def execute_device(self, device, options, slot, *, target_c=None, suspend_heat=False):
         key = device.removeprefix("device:")
         mapping = options["device_control_mappings"][key]
@@ -1023,8 +1034,28 @@ class DeviceOperations:
         errors = execution_setup_errors(mapping)
         if errors:
             raise ValueError("; ".join(errors))
-        interval_heat = command["type"] == "heating_schedule"
-        heat_requested = command.get("heating") if interval_heat else None
+        from .room_targets import room_target, requested_heat
+        model = next(m for m in models if m["key"] == key)
+        area = mapping.get('room_area_id')
+        room_interval = (model.get('category') == 'heating' and command['type'] in ('heating_schedule', 'switch_schedule'))
+        room_override = target_c is not None and model.get('category') == 'heating' and area
+        room_demand = None
+        if room_interval or room_override:
+            try:
+                required = target_c if room_override else room_target(selected, slot, area, key).target_c
+            except ValueError as error:
+                raise ControlPlanError(str(error)) from error
+            temperature = self.controlled_room_temperature(options, area, selected)
+            native = self.actuator_state(actuator_targets(mapping)[0])
+            # Native HVAC action, not an ambient-derived setpoint, carries the hysteresis state.
+            previous = native.state == 'on' if kind == 'switch_schedule' else native.attributes.get('hvac_action') == 'heating'
+            economic = False if room_override else (command.get('heating') is True or command.get('on_seconds') == 900)
+            room_demand = requested_heat(temperature, required, economic=economic, previous=previous,
+                                        curtailed=bool((slot or {}).get('heating_curtailed')))
+            if kind == 'switch_schedule':
+                command = {'type':'switch_schedule', 'on_seconds':900 if room_demand else 0}
+        interval_heat = command["type"] == "heating_schedule" or room_override and kind == 'setpoint'
+        heat_requested = room_demand if room_demand is not None else command.get("heating") if interval_heat else None
         if interval_heat:
             model = next(m for m in models if m["key"] == key)
             if kind != "setpoint" or model.get("category") != "heating" or model.get("load_type") not in ("fixed_full_load", "duty_cycle", "inverter"):
@@ -1147,11 +1178,11 @@ class DeviceOperations:
                         raise ValueError("temperature control must use Celsius")
                     step, origin = finite(state.attributes.get("step", 1)), finite(state.attributes["min"])
                 values[entity] = rounded_setpoint(command["target_c"], origin, step)
-            if ("room_target_c" in command or interval_heat and heat_requested) and self.shed_scheduled_heat(targets[0], self.actuator_state(targets[0])):
+            if target_c is None and ("room_target_c" in command or interval_heat and heat_requested) and self.shed_scheduled_heat(targets[0], self.actuator_state(targets[0])):
                 await self.pause_thermostat(device, options, targets[0], accepted=values[targets[0]])
                 return self.scheduled_heat_limited()
         else:
-            if room_relay or (target_c is not None and kind == "switch_schedule"):
+            if room_relay or (target_c is not None and kind == "switch_schedule" and room_demand is None):
                 sensor = mapping["temperature_entity_id"]
                 measured = self.state(sensor)
                 try:
@@ -1167,7 +1198,7 @@ class DeviceOperations:
                     return self.scheduled_heat_limited()
             else:
                 on = command["permitted"] if kind == "permit_inhibit" else command["on_seconds"] == 900
-                if on and model.get("category") == "heating" and self.shed_scheduled_heat(targets[0], self.actuator_state(targets[0])):
+                if target_c is None and on and model.get("category") == "heating" and self.shed_scheduled_heat(targets[0], self.actuator_state(targets[0])):
                     await self.capture(device, options, targets)
                     await self.command(targets[0], 'off')
                     return self.scheduled_heat_limited()

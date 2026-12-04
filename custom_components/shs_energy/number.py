@@ -26,10 +26,7 @@ class HeatingNumber(HeatingEntity, NumberEntity):
     def native_value(self):
         if self.field != 'target':
             return self.minutes
-        if self.row.get('override_target_c') is not None and not self.row.get('equipment_targets'):
-            return self.row['override_target_c']
-        room_target = self.row.get('room_target_c')
-        return self.row['applied_c'] if room_target is None else room_target
+        return self.row.get('target_c')
 
     @property
     def native_min_value(self):
@@ -53,7 +50,7 @@ class HeatingNumber(HeatingEntity, NumberEntity):
     @property
     def extra_state_attributes(self):
         return {key: self.row.get(key) for key in ('planned_target_c', 'applied_c', 'expires_at',
-                                                    'override_target_c', 'scheduled_heating', 'equipment_names',
+                                                    'override_target_c', 'scheduled_heating', 'scheduled_room_mode', 'equipment_names',
                                                     'relay_states', 'equipment_targets', 'equipment_states')}
 
     async def async_set_native_value(self, value):

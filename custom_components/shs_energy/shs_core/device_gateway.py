@@ -256,14 +256,14 @@ class DeviceGateway(DeviceOperations):
         """Convert the finite semantic payload to the shared operation inputs."""
         p = intent.parameters
         if intent.operation == 'heat':
-            if (set(p) != {'revision', 'target_c', 'models'} or not intent.device.startswith('device:')
+            if (set(p) - {'room_group'} != {'revision', 'target_c', 'models'} or not intent.device.startswith('device:')
                     or type(p['revision']) is not int or type(p['target_c']) not in (int, float)
                     or not any(model['key'] == intent.device.removeprefix('device:')
                                and model.get('category') in ('heating', 'pool_heating')
                                and model.get('control_type') in ('setpoint', 'switch_schedule')
                                for model in p['models'])):
                 raise ValueError('Invalid room heating intention')
-            return {'device_models': p['models']}, None
+            return {'device_models': p['models'], 'room_group': p.get('room_group')}, None
         if intent.operation == 'curtail':
             if set(p) != {'models'} or type(p['models']) is not list:
                 raise ValueError('Invalid heating relief intention')
@@ -292,12 +292,14 @@ class DeviceGateway(DeviceOperations):
             return {'device_models':p['models'], 'pool':{'stop_temperature_c':p['stop_temperature_c']}}, dict(start=p['start'], pool_w=p['heating_w'], pool_permitted=p['pool_permitted'])
         if intent.device.startswith('device:'):
             key = intent.device.removeprefix('device:')
-            if (set(p) - {'charge_setback', 'run'} != {'start', 'commands', 'models'}
+            if (set(p) - {'charge_setback', 'run', 'room_targets', 'room_members', 'room_group', 'heating_curtailed'} != {'start', 'commands', 'models'}
                     or not valid_run(p.get('run'))
-                    or type(p.get('charge_setback', False)) is not bool or key not in p['commands']):
+                    or type(p.get('charge_setback', False)) is not bool
+                    or type(p.get('heating_curtailed', False)) is not bool or key not in p['commands']):
                 raise ValueError('Invalid mapped device intention')
-            return {'device_models':p['models']}, dict(start=p['start'], device_commands=p['commands'],
-                charge_setback=p.get('charge_setback', False))
+            return {'device_models':p['models'], 'room_members':p.get('room_members', {}), 'room_group':p.get('room_group')}, dict(
+                start=p['start'], device_commands=p['commands'], room_targets=p.get('room_targets', {}),
+                heating_curtailed=p.get('heating_curtailed', False), charge_setback=p.get('charge_setback', False))
         raise ValueError('Battery control requires an admitted native transition')
 
     def capacity_reduction_available(self, owner, value):

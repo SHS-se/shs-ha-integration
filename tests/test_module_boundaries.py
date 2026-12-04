@@ -64,7 +64,7 @@ PURE_MODULES = (
     "shs_core.electricity_cost",
     "shs_core.tariff",
     "shs_core.thermal", "shs_core.heating_history", "shs_core.heating_lineage", "shs_core.probe_evidence",
-    "shs_core.room_thermometers", "shs_core.room_thermometer_group",
+    "shs_core.room_thermometers", "shs_core.room_thermometer_group", "shs_core.room_targets",
 )
 
 # Thin by design: they wire Home Assistant to the modules above.

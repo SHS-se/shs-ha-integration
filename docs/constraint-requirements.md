@@ -220,3 +220,22 @@ existing Heat activation, shared import priority, verification and explicit
 handover contracts still apply. Fixed-full-load and duty-cycle room heaters are
 planned at full measured operating power while heating; only inverter ON draw
 may vary with its measured model.
+
+User correction, 5 December 2026: whole-quarter heating commands are economic
+requests, not the room temperature requirement. The website publishes each
+room's configured off/frost, setback or comfort target and mode for each quarter,
+independently of model availability and retained economic commands. Execution
+maintains that target from the configured room thermometer/group even when the
+economic request is OFF. Economic ON may still preheat above the current target.
+The configured frost target remains a floor in off mode and in summer.
+
+An explicit timed room override replaces both scheduled floor and economic
+preheat until cancelled or expired. All room members share its target. The
+Number control displays override target when active and scheduled target
+otherwise; +/- immediately starts or edits the timed override from that value.
+Room edits use the website Comfort editor's existing 5–30 C domain and 0.1 C
+precision, independently of native equipment ranges. Native ambient and grid
+only translate resolved heat demand into actuator instructions. Capacity admission
+and explicit curtailment still bound physical demand. Missing policy or room
+observation holds existing settings with a device-specific explanation, never a
+fabricated target or baseline write. Expiry/resume reads the current schedule.

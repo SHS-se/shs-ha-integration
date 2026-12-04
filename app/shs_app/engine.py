@@ -478,7 +478,7 @@ class AppEngine:
                 if isinstance(commands, dict):
                     zones.update('device:' + key for key, command in commands.items()
                                  if isinstance(command, dict) and
-                                 (command.get('type') == 'room_relay' or 'room_target_c' in command))
+                                 (command.get('type') in ('room_relay', 'heating_schedule', 'switch_schedule') or 'room_target_c' in command))
                 if zones:
                     self.scheduler.request('heating_capacity', zones)
             after = changed
@@ -631,7 +631,14 @@ class AppEngine:
                             area = mapping.get('room_area_id')
                             if area and kind in ('setpoint', 'switch_schedule'):
                                 device.update(room_area_id=area, room_name=names.get(area))
-                            _, slot = h.binding_plan_for(owner, options)
+                            selected, slot = h.binding_plan_for(owner, options)
+                            if area and selected and slot:
+                                from shs_core.room_targets import room_target
+                                try:
+                                    target = room_target(selected, slot, area, device['key'])
+                                    device.update(planned_room_target_c=target.target_c, scheduled_room_mode=target.mode)
+                                except ValueError:
+                                    pass
                             try:
                                 command = slot_command(slot or {}, device['key'])
                             except ValueError:

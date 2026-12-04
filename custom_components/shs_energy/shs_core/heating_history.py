@@ -460,7 +460,7 @@ def _group_status(reference, members, resolution, learned, steps, at):
             state = notes.get(entity, "ready")
         sources[entity] = {"state": state, "step_c": (steps or {}).get(entity),
             **({"offset_c": known.offset_c, "spread_c": known.spread_c, "hours": known.hours} if known else {})}
-    return {"at": at.isoformat(), "value": resolution.value, "reason": resolution.reason, "sources": sources}
+    return {"reference": reference, "at": at.isoformat(), "value": resolution.value, "reason": resolution.reason, "sources": sources}
 
 
 async def capture_heating_history(

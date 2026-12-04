@@ -141,10 +141,12 @@ class GatewayService:
             override_target_c=active['target_c'] if active else None,
             scheduled_heating={owner: row.get('scheduled_heating') for owner, (row, _) in members.items()},
             equipment_names={owner: row['name'] for owner, (row, _) in members.items()},
-            room_target_c=active['target_c'] if active and room_target is not None else room_target,
+            room_target_c=active['target_c'] if active else room_target,
+            scheduled_room_mode=self.single_heating_value(row.get('scheduled_room_mode') for row, _ in members.values()),
             expires_at=active['expires_at'] if active else None, applied_c=applied,
-            min_c=max(lower, default=None), max_c=min(upper, default=None),
-            step=steps[0] if len(steps) == 1 else .1,
+            # Room temperatures use the website Comfort editor domain, not the native actuator grid.
+            min_c=5 if area else max(lower, default=None), max_c=30 if area else min(upper, default=None),
+            step=.1 if area else steps[0] if len(steps) == 1 else .1,
             minutes=book['zones'].get(room, {}).get('minutes', DEFAULT_MINUTES),
             controlling=controlling_room, relay_states=relay_states, equipment_targets=thermostats,
             equipment_states=equipment_states)

@@ -493,6 +493,8 @@ def capped_intention(value, maximum_w, *, native=None, logical_minimum_a=0):
     else:
         key = owner.removeprefix('device:')
         command = p['commands'][key]
+        if 'room_targets' in p:
+            p['heating_curtailed'] = True
         if command['type'] == 'switch_schedule':
             command['on_seconds'] = 0
         elif command['type'] == 'heating_schedule':

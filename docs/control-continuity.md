@@ -238,3 +238,14 @@ What to take from it:
   `tests/test_pool_switch_gap.py`, `tests/test_minimum_run.py` and
   `tests/test_verification.py`. Rewriting those tests to fit new behaviour is the
   signal to stop and ask.
+
+### 5 December 2026 — configured room floors
+
+The owner explicitly required scheduled setback/comfort/frost protection even
+when a quarter's economic heating request is OFF. A valid current room target
+and live configured room observation may therefore request heating. This is
+normal execution of the accepted policy, including admitted Off-to-Heat activation.
+It does not authorize writes on missing/expired plans, missing observations,
+restarts or faults. Those cases still hold the last sent setting. A timed manual
+room override replaces the scheduled floor and economic preheat; cancel/expiry
+restores the current accepted schedule, with normal import admission.

@@ -196,12 +196,20 @@ class HeatingOverridesTests(IsolatedAsyncioTestCase):
             return await self.physical.perform({**request, 'headroom_reserved': True})
         return native, apply
 
+    def scheduled_room(self, slot, target=12, area='synthetic-room'):
+        self.options['device_control_mappings']['heater']['room_area_id'] = area
+        self.options['rooms'] = {area: {'temperature_entity_id':'sensor.required_room'}}
+        self.states['sensor.required_room'] = State(20, unit_of_measurement='°C')
+        self.plan['room_members'] = {area:['heater']}
+        slot['room_targets'] = {area:{'mode':'low-temp','target_c':target}}
+
     async def test_interval_heat_targets_follow_live_ambient_and_not_a_planner_temperature(self):
         self.models[0]['load_type'] = 'duty_cycle'
         native = self.states['climate.heater']
         native.attributes.update(current_temperature=19.5, target_temp_step=.5)
         slot = dict(start=datetime.now(timezone.utc).isoformat(),
                     device_commands={'heater': {'type':'heating_schedule', 'heating':True}})
+        self.scheduled_room(slot)
         async def apply():
             request = device_intent(OWNER, 'apply', self.plan, slot, configuration_revision=1, policy_revision=1)
             return await self.physical.perform({**request, 'headroom_reserved':True})
@@ -237,6 +245,7 @@ class HeatingOverridesTests(IsolatedAsyncioTestCase):
             self.calls.append(service)
             self.states[data['entity_id']].state = service.removeprefix('turn_')
         self.hass.services.async_call = write
+        self.scheduled_room(slot)
         async def apply():
             request = device_intent(OWNER, 'apply', self.plan, slot, configuration_revision=1, policy_revision=1)
             return await self.physical.perform({**request,'headroom_reserved':True})
@@ -256,6 +265,7 @@ class HeatingOverridesTests(IsolatedAsyncioTestCase):
         native.attributes.update(current_temperature=20, target_temp_step=1)
         slot = dict(start=datetime.now(timezone.utc).isoformat(),
                     device_commands={'heater': {'type':'heating_schedule', 'heating':False}})
+        self.scheduled_room(slot)
         request = device_intent(OWNER, 'apply', self.plan, slot, configuration_revision=1, policy_revision=1)
         self.assertIsNone((await self.physical.perform({**request,'headroom_reserved':True}))['error'])
         self.assertFalse(self.calls)
@@ -286,6 +296,7 @@ class HeatingOverridesTests(IsolatedAsyncioTestCase):
         self.models[0]['load_type'] = 'inverter'
         slot = dict(start=self.clock.isoformat(), device_commands={
             'heater': {'type': 'heating_schedule', 'heating': False}})
+        self.scheduled_room(slot)
         request = device_intent(OWNER, 'apply', self.plan, slot, configuration_revision=1, policy_revision=1)
         self.assertIsNone((await self.physical.perform({**request, 'headroom_reserved': True}))['error'])
         self.assertEqual(native.state, 'heat')
@@ -492,11 +503,12 @@ class HeatingOverridesTests(IsolatedAsyncioTestCase):
         service.active = True
         service.heating = self.book
         service.projection = {'execution_devices': [dict(key='heater', name='Heater', category='heating',
-            planned=True, mode='controlling', permission={'controller_id': OWNER}, scheduled_heating=False)]}
+            planned=True, mode='controlling', permission={'controller_id': OWNER}, scheduled_heating=False, planned_room_target_c=18, scheduled_room_mode='low-temp')]}
         zone = service.heating_controls()['zones']['room:bathroom']
         self.assertEqual(zone['scheduled_heating'], {OWNER: False})
         self.assertIsNone(zone['override_target_c'])
-        self.assertIsNone(zone['planned_target_c'])
+        self.assertEqual(zone['planned_target_c'], 18)
+        self.assertEqual(zone['target_c'], 18)
         self.assertIsNone(zone['applied_c'])
         self.assertEqual(zone['relay_states'], {OWNER: 'off'})
         self.assertEqual(self.calls, [])
@@ -513,13 +525,14 @@ class HeatingOverridesTests(IsolatedAsyncioTestCase):
         service.projection['execution_devices'][0]['scheduled_heating'] = True
         zone = service.heating_controls()['zones']['room:bathroom']
         self.assertEqual(zone['scheduled_heating'], {OWNER: True})
-        self.assertIsNone(zone['planned_target_c'])
+        self.assertEqual(zone['planned_target_c'], 18)
+        self.assertEqual(zone['target_c'], 18)
         await service.change_heating(dict(owner='room:bathroom', field='target', value=21))
         self.clock += timedelta(minutes=61)
         self.assertIsNone(service.heating_controls()['zones']['room:bathroom']['override_target_c'])
         self.assertEqual(self.calls, [])
 
-    async def test_writable_setpoint_reads_equipment_until_override_is_applied(self):
+    async def test_writable_setpoint_reads_requested_target_independently_of_equipment(self):
         native = {'state': 'heat', 'attributes': self.states['climate.heater'].attributes}
         source = SimpleNamespace(options=lambda: self.options, report=lambda entity: native)
         service = GatewayService(SimpleNamespace(listeners=set()), {}, source)
@@ -538,7 +551,7 @@ class HeatingOverridesTests(IsolatedAsyncioTestCase):
         entry = SimpleNamespace(entry_id='home', data={'device_token_id': 'token'},
             runtime_data=SimpleNamespace(service=service, online=True))
         entity = number.HeatingNumber(entry, OWNER, service.heating_controls()['zones'][OWNER], 'target')
-        self.assertEqual(entity.native_value, 20)
+        self.assertEqual(entity.native_value, 19)
         self.assertEqual(entity.extra_state_attributes['planned_target_c'], 19)
 
         await entity.async_set_native_value(22)
@@ -546,7 +559,7 @@ class HeatingOverridesTests(IsolatedAsyncioTestCase):
         self.assertEqual(entity.row['target_c'], 22)
         self.assertEqual(entity.extra_state_attributes['override_target_c'], 22)
         self.assertEqual(entity.extra_state_attributes['equipment_states'], {OWNER: 'heat'})
-        self.assertEqual(entity.native_value, 20)
+        self.assertEqual(entity.native_value, 22)
         manual = active_heating(self.book.value, self.options, OWNER, self.clock)
         result = await self.physical.perform(self.intent('heat', manual))
         self.assertIsNone(result['error'])
@@ -555,15 +568,19 @@ class HeatingOverridesTests(IsolatedAsyncioTestCase):
 
         native['state'] = 'unavailable'
         entity.row = service.heating_controls()['zones'][OWNER]
-        self.assertIsNone(entity.native_value)
+        self.assertEqual(entity.native_value, 22)
 
         self.options['device_control_mappings']['heater']['actuator_entity_ids'] = ['number.target']
         native.update(state='19.5', attributes={'min': 5, 'max': 35, 'step': .5})
         entity.row = service.heating_controls()['zones'][OWNER]
-        self.assertEqual(entity.native_value, 19.5)
+        self.assertEqual(entity.native_value, 22)
 
     async def test_mixed_room_override_shares_target_and_restores_the_relay_plan(self):
         room = 'room:bathroom'
+        self.options['rooms'] = {'bathroom':{'temperature_entity_id':'sensor.room'}}
+        self.plan['room_members'] = {'bathroom':['heater','rack']}
+        self.models[0]['load_type'] = 'fixed_full_load'
+        self.states['climate.heater'].attributes.update(current_temperature=20.5, hvac_action='idle')
         relay = 'device:rack'
         self.options['device_control_mappings']['heater']['room_area_id'] = 'bathroom'
         self.options['device_control_mappings']['rack'] = {
@@ -593,11 +610,13 @@ class HeatingOverridesTests(IsolatedAsyncioTestCase):
         service.heating = self.book
         service.projection = {'execution_devices': [
             dict(key=key, name=key, category='heating', planned=True, mode='controlling',
-                 permission={'controller_id': owner})
+                 permission={'controller_id': owner}, planned_room_target_c=18)
             for key, owner in (('heater', OWNER), ('rack', relay))]}
         zones = service.heating_controls()['zones']
         self.assertEqual(list(zones), [room])
         self.assertEqual(zones[room]['entity_owner'], OWNER)
+        self.assertEqual(zones[room]['target_c'], 18)
+        self.assertEqual(zones[room]['equipment_targets'], {OWNER:20})
         await service.change_heating(dict(owner=room, field='minutes', value=1))
         await service.change_heating(dict(owner=room, field='target', value=22))
         status = service.heating_controls()['zones'][room]
@@ -612,6 +631,7 @@ class HeatingOverridesTests(IsolatedAsyncioTestCase):
         self.assertIsNone(result['error'])
         slot = dict(start=self.clock.isoformat(), device_commands={
             'rack': {'type': 'switch_schedule', 'on_seconds': 0}})
+        slot['room_targets'] = {'bathroom':{'mode':'low-temp','target_c':18}}
         def relay_intent(operation, heating=None):
             return device_intent(relay, operation, self.plan, slot, configuration_revision=1,
                                  policy_revision=1, heating=heating)

@@ -749,8 +749,10 @@ class ScheduledController(DeviceOperations):
                         # A room target stays executable when its temperature
                         # returns. Hold locally so a replan cannot erase it.
                         room_temperature_gap = (isinstance(err, ControlObservationError) and err.unavailable
-                            and command.get("type") == "room_relay" and err.entity
-                            == options.get("device_control_mappings", {}).get(owner, {}).get("temperature_entity_id"))
+                            and (command.get("type") == "room_relay" and err.entity
+                            == options.get("device_control_mappings", {}).get(owner, {}).get("temperature_entity_id")
+                            or command.get("type") in ("heating_schedule", "switch_schedule")
+                            and options.get("device_control_mappings", {}).get(owner, {}).get("room_area_id") in (slot or {}).get("room_targets", {})))
                         if isinstance(err, ControlObservationError) and err.transient:
                             # Nothing is written or handed back while an entity is away. A
                             # handover the select already asked for stays queued for its return.

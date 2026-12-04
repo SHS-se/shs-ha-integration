@@ -44,6 +44,11 @@ class RemoteDevices:
             raise AdmissionPending('Device policy has not been admitted')
         intent = device_intent(device, operation, plan, slot,
             configuration_revision=self.context['configuration_revision'], policy_revision=self.context['policy_revision'], heating=heating)
+        if device.startswith('device:') and operation in ('apply', 'heat'):
+            mapping = self.household.resolved_options().get('device_control_mappings', {}).get(device.removeprefix('device:'), {})
+            group = self.household.room_thermometer_group_status.get(mapping.get('room_area_id'))
+            if group:
+                intent['parameters']['room_group'] = group
         response = await self.gateway.call('device', {'intent':intent})
         if response['reservation_required']:
             self.wake_battery()

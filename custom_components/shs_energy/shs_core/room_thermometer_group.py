@@ -254,22 +254,25 @@ def resolve(reference, members, hourly, window, *, steps=None, reference_since=N
                 notes.append((source, "watching"))
             else:
                 following.append((source, row[0] - (learned[source].offset_c if source != reference else 0.0)))
-        if len(following) >= 3:
-            middle = median(value for _, value in following)
-            kept = [(source, value) for source, value in following if abs(value - middle) <= agreement(source)]
-            notes.extend((source, "left_out") for source, _ in following if (source, _) not in kept)
-            following = kept
-        if not following:
-            result[at] = Resolution(None, (), tuple(notes), "no_source")
-            continue
-        if len(following) == 2 and abs(following[0][1] - following[1][1]) > max(agreement(following[0][0]), agreement(following[1][0])):
-            result[at] = Resolution(None, (), tuple(notes), "disagree")
-            continue
-        measuring = [(source, value) for source, value in following if source == reference
-                     or (steps.get(source) is not None and steps[source] <= MEASURES_STEP_RATIO * own_step)]
-        forming = measuring or following
-        notes.extend((source, "ready") for source, _ in following if (source, _) not in forming)
-        values = [value for _, value in forming]
-        value = values[0] if len(values) == 1 else sum(values) / 2 if len(values) == 2 else median(values)
-        result[at] = Resolution(round(value, 4), tuple(source for source, _ in forming), tuple(notes))
+        result[at] = form_readings(reference, following, steps, own_step, agreement, notes)
     return result, last
+
+
+def form_readings(reference, following, steps, own_step, agreement, notes):
+    """The shared consensus of available, calibrated room thermometers."""
+    if len(following) >= 3:
+        middle = median(value for _, value in following)
+        kept = [(source, value) for source, value in following if abs(value - middle) <= agreement(source)]
+        notes.extend((source, "left_out") for source, _ in following if (source, _) not in kept)
+        following = kept
+    if not following:
+        return Resolution(None, (), tuple(notes), "no_source")
+    if len(following) == 2 and abs(following[0][1] - following[1][1]) > max(agreement(following[0][0]), agreement(following[1][0])):
+        return Resolution(None, (), tuple(notes), "disagree")
+    measuring = [(source, value) for source, value in following if source == reference
+                 or (steps.get(source) is not None and steps[source] <= MEASURES_STEP_RATIO * own_step)]
+    forming = measuring or following
+    notes.extend((source, "ready") for source, _ in following if (source, _) not in forming)
+    values = [value for _, value in forming]
+    value = values[0] if len(values) == 1 else sum(values) / 2 if len(values) == 2 else median(values)
+    return Resolution(round(value, 4), tuple(source for source, _ in forming), tuple(notes))
