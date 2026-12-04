@@ -261,6 +261,56 @@ class HeatingOverridesTests(IsolatedAsyncioTestCase):
         self.assertFalse(self.calls)
         self.assertEqual(native.state, 'off')
 
+    async def test_explicit_room_override_activates_off_only_after_capacity_admission(self):
+        native, _ = self.scheduled_thermostat(temperature=25, current_temperature=18, hvac_action='off')
+        native.state = 'off'
+        await self.book.change({'owner': OWNER, 'field': 'target', 'value': 22}, self.options,
+                               (['climate.heater'], 5, 35), set())
+        manual = active_heating(self.book.value, self.options, OWNER, self.clock)
+        self.physical.external_ready = Mock(return_value=False)
+        blocked = await self.physical.perform(self.intent('heat', manual))
+        self.assertIsNotNone(blocked['error'])
+        self.assertEqual(self.calls, [])
+        self.physical.external_ready.return_value = True
+        result = await self.physical.perform(self.intent('heat', manual))
+        self.assertIsNone(result['error'], result)
+        self.assertEqual(self.calls, ['set_hvac_mode', 'set_temperature'])
+        self.assertEqual((native.state, native.attributes['temperature']), ('heat', 22))
+        self.physical.external_ready.assert_any_call(OWNER, entity='climate.heater', value='heat',
+                                                     priority=True)
+        record = self.physical.ownership.records[OWNER]
+        self.assertEqual(record['original_hvac_modes'], {'climate.heater': 'off'})
+        self.assertEqual(record['originals'], {'climate.heater': 25})
+        await self.book.change({'owner': OWNER, 'field': 'resume', 'value': None}, self.options,
+                               (['climate.heater'], 5, 35), set())
+        self.models[0]['load_type'] = 'inverter'
+        slot = dict(start=self.clock.isoformat(), device_commands={
+            'heater': {'type': 'heating_schedule', 'heating': False}})
+        request = device_intent(OWNER, 'apply', self.plan, slot, configuration_revision=1, policy_revision=1)
+        self.assertIsNone((await self.physical.perform({**request, 'headroom_reserved': True}))['error'])
+        self.assertEqual(native.state, 'heat')
+        self.assertLess(native.attributes['temperature'], 17)
+        self.assertEqual(self.calls.count('set_hvac_mode'), 1)
+
+    async def test_explicit_override_preserves_other_modes_and_non_room_equipment(self):
+        native, _ = self.scheduled_thermostat(temperature=25, current_temperature=18)
+        await self.book.change({'owner': OWNER, 'field': 'target', 'value': 22}, self.options,
+                               (['climate.heater'], 5, 35), set())
+        manual = active_heating(self.book.value, self.options, OWNER, self.clock)
+        for mode, category in (('cool', 'heating'), ('fan_only', 'heating'), ('off', 'other')):
+            with self.subTest(mode=mode, category=category):
+                native.state = mode
+                self.models[0]['category'] = category
+                if category == 'other':
+                    with self.assertRaisesRegex(ValueError, 'Invalid room heating intention'):
+                        await self.physical.perform(self.intent('heat', manual))
+                else:
+                    result = await self.physical.perform(self.intent('heat', manual))
+                    self.assertIsNotNone(result['error'])
+                self.assertEqual(native.state, mode)
+                self.assertEqual(native.attributes['temperature'], 25)
+                self.assertEqual(self.calls, [])
+
     async def test_scheduled_heat_from_off_reserves_start_and_hands_back_both_native_settings(self):
         native, apply = self.scheduled_thermostat(temperature=29, current_temperature=18, hvac_action='off')
         native.state = 'off'

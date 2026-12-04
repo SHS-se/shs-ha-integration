@@ -1101,14 +1101,14 @@ class DeviceOperations:
                 if not self.matches(entity, 'heat'):
                     raise HeatingDeferred('Resuming scheduled heating')
         reactivated = False
-        if (target_c is None and kind == 'setpoint' and model.get('category') == 'heating'
+        if (kind == 'setpoint' and model.get('category') == 'heating'
                 and device_planning_path(model) == 'room' and targets[0].startswith('climate.')
                 and self.matches(targets[0], 'off')):
             entity = targets[0]
             mode = device_mode(options, device)
             if mode != ('control_verification' if self.verifying else 'controlling'):
                 raise ControlPlanError('Room Heat activation requires heating control permission')
-            if self.shed_scheduled_heat(entity, self.actuator_state(entity)):
+            if target_c is None and self.shed_scheduled_heat(entity, self.actuator_state(entity)):
                 return self.scheduled_heat_limited()
             self.check_room_heat_activation(entity, command['target_c'])
             record = await self.capture(device, options, targets)
