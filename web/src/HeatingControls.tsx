@@ -2,7 +2,10 @@ import {useEffect, useRef, useState} from 'react';
 import {fetchApp} from './ingress';
 
 type Zone = {
-  name: string; planned_target_c: number | null; room_target_c?: number | null;
+  name: string; planned_target_c: number | null; override_target_c: number | null;
+  scheduled_heating: Record<string, boolean | null>;
+  equipment_targets: Record<string, number | null>; equipment_names: Record<string, string>;
+  equipment_states: Record<string, string | null>;
   min_c: number | null; max_c: number | null; step: number;
   applied_c: number | null; expires_at: string | null;
   minutes: number; controlling: boolean;
@@ -102,16 +105,22 @@ export function HeatingControls() {
         const disabled = saving || !zone.controlling;
         return <div className="controller-row" key={owner}>
           <h3>{zone.name}</h3>
-          <NumberEdit label="Setpoint temperature (°C)" value={zone.room_target_c ?? zone.applied_c} min={zone.min_c ?? undefined}
+          <p className="muted">The plan switches heating on and off. Enter a temperature for a temporary room override.</p>
+          {Object.entries(zone.scheduled_heating).map(([device, heating]) =>
+            <p key={device}>{zone.equipment_names[device]}: {heating === null ? 'No current heating instruction'
+              : heating ? 'Scheduled to heat' : 'Scheduled not to heat'}</p>)}
+          {Object.entries(zone.equipment_targets).map(([device, target]) =>
+            <p className="muted" key={device}>{zone.equipment_names[device]} thermostat setting: {target == null ? 'Unavailable' : `${target} °C`} ({zone.equipment_states[device] ?? 'Unavailable'})</p>)}
+          {Object.entries(zone.relay_states ?? {}).map(([device, state]) =>
+            <p className="muted" key={device}>{zone.equipment_names[device]} relay: {state ?? 'Unavailable'}</p>)}
+          <NumberEdit label="Temporary room temperature (°C)" value={zone.override_target_c} min={zone.min_c ?? undefined}
             max={zone.max_c ?? undefined} step={zone.step} disabled={disabled}
             commit={value => void change({owner, field: 'target', value})}/>
-          {(zone.room_target_c ?? zone.applied_c) == null && Object.keys(zone.relay_states ?? {}).length > 0 &&
-            <p className="muted">The plan switches heating on and off. Enter a setpoint to override it.</p>}
           <NumberEdit label={zone.expires_at ? 'Remaining minutes' : 'Override duration (minutes)'} value={remaining}
             min={1} step={1} disabled={disabled} commit={value => void change({owner, field: 'minutes', value})}/>
           {zone.expires_at && <button type="button" disabled={disabled}
             onClick={() => void change({owner, field: 'resume', value: null})}>Return to plan</button>}
-          {!zone.controlling && <p className="muted">Enable Controlling to change this room’s setpoint.</p>}
+          {!zone.controlling && <p className="muted">Enable Controlling to set a temporary room temperature.</p>}
           {zone.planned_target_c != null && <details>
             <summary>Plan details</summary>
             <p className="muted">Planned setpoint {zone.planned_target_c} °C</p>

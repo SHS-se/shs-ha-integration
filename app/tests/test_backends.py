@@ -253,6 +253,7 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
 
         observer = SimpleNamespace(_plan_configuration_changed=True,
             async_optimisation_push=upload, async_replan_poll=poll)
+        engine.history_drains['observer'] = SimpleNamespace(household=observer, plan_exchange=poll)
         quarter = PLAN_EXCHANGE_INTERVAL_MINUTES * 60
         offset = OPTIMISATION_STARTUP_DELAY_SECONDS
         with (patch('shs_app.engine.asyncio.sleep', side_effect=sleep),

@@ -968,6 +968,26 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(refreshed['values']['entry_total_import_price']['attributes']['forecast'],[])
             for calculation in calculations.values():self.assertEqual(calculation.call_count,2)
 
+    async def test_heating_projection_exposes_interval_requests_without_numeric_targets(self):
+        from unittest.mock import AsyncMock
+        engine = self.engine()
+        await engine.load()
+        await engine.activate()
+        devices = [dict(key=key, name=key, planned=True, category='heating', mode='controlling',
+                       permission={'controller_id': 'device:' + key, 'reason': None}) for key in ('thermostat', 'relay')]
+        engine.editor.devices = AsyncMock(return_value=devices)
+        for heating in (False, True):
+            slot = {'device_commands': {
+                'thermostat': {'type': 'heating_schedule', 'heating': heating},
+                'relay': {'type': 'switch_schedule', 'on_seconds': 900 if heating else 0}}}
+            with patch.object(engine.household, 'binding_plan_for', return_value=({}, slot)):
+                await engine.project()
+            rows = self.published[-1]['execution_devices']
+            self.assertEqual([row['scheduled_heating'] for row in rows], [heating, heating])
+            for row in rows:
+                self.assertNotIn('planned_target_c', row)
+                self.assertNotIn('planned_room_target_c', row)
+
     async def test_pool_projects_separate_heater_and_pump_meter_readings(self):
         from unittest.mock import AsyncMock
         from shs_app.entities import project_entities

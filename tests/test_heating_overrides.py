@@ -431,6 +431,44 @@ class HeatingOverridesTests(IsolatedAsyncioTestCase):
         self.assertEqual(self.calls, ['set_hvac_mode'])
         self.assertEqual(native.state, 'heat')
 
+    async def test_interval_room_status_and_explicit_override_are_separate(self):
+        self.options['device_control_mappings']['heater'].update(
+            control_type='switch_schedule', actuator_entity_ids=['switch.heater'],
+            room_area_id='bathroom', temperature_entity_id='sensor.room')
+        native = {'state': 'off', 'attributes': {}}
+        source = SimpleNamespace(options=lambda: self.options, report=lambda entity: native,
+                                 area_names=lambda: {'bathroom': 'Bathroom'})
+        service = GatewayService(SimpleNamespace(listeners=set()), {}, source)
+        service.active = True
+        service.heating = self.book
+        service.projection = {'execution_devices': [dict(key='heater', name='Heater', category='heating',
+            planned=True, mode='controlling', permission={'controller_id': OWNER}, scheduled_heating=False)]}
+        zone = service.heating_controls()['zones']['room:bathroom']
+        self.assertEqual(zone['scheduled_heating'], {OWNER: False})
+        self.assertIsNone(zone['override_target_c'])
+        self.assertIsNone(zone['planned_target_c'])
+        self.assertIsNone(zone['applied_c'])
+        self.assertEqual(zone['relay_states'], {OWNER: 'off'})
+        self.assertEqual(self.calls, [])
+        await service.change_heating(dict(owner='room:bathroom', field='target', value=22))
+        zone = service.heating_controls()['zones']['room:bathroom']
+        self.assertEqual(zone['override_target_c'], 22)
+        self.assertIsNone(zone['applied_c'])  # A relay has no native numeric target.
+        self.assertEqual(zone['relay_states'], {OWNER: 'off'})
+        await service.change_heating(dict(owner='room:bathroom', field='minutes', value=25))
+        self.assertEqual(service.heating_controls()['zones']['room:bathroom']['expires_at'],
+                         (self.clock + timedelta(minutes=25)).isoformat())
+        await service.change_heating(dict(owner='room:bathroom', field='resume', value=None))
+        self.assertIsNone(service.heating_controls()['zones']['room:bathroom']['override_target_c'])
+        service.projection['execution_devices'][0]['scheduled_heating'] = True
+        zone = service.heating_controls()['zones']['room:bathroom']
+        self.assertEqual(zone['scheduled_heating'], {OWNER: True})
+        self.assertIsNone(zone['planned_target_c'])
+        await service.change_heating(dict(owner='room:bathroom', field='target', value=21))
+        self.clock += timedelta(minutes=61)
+        self.assertIsNone(service.heating_controls()['zones']['room:bathroom']['override_target_c'])
+        self.assertEqual(self.calls, [])
+
     async def test_writable_setpoint_reads_equipment_until_override_is_applied(self):
         native = {'state': 'heat', 'attributes': self.states['climate.heater'].attributes}
         source = SimpleNamespace(options=lambda: self.options, report=lambda entity: native)
@@ -456,6 +494,8 @@ class HeatingOverridesTests(IsolatedAsyncioTestCase):
         await entity.async_set_native_value(22)
         entity.row = service.heating_controls()['zones'][OWNER]
         self.assertEqual(entity.row['target_c'], 22)
+        self.assertEqual(entity.extra_state_attributes['override_target_c'], 22)
+        self.assertEqual(entity.extra_state_attributes['equipment_states'], {OWNER: 'heat'})
         self.assertEqual(entity.native_value, 20)
         manual = active_heating(self.book.value, self.options, OWNER, self.clock)
         result = await self.physical.perform(self.intent('heat', manual))
@@ -510,6 +550,10 @@ class HeatingOverridesTests(IsolatedAsyncioTestCase):
         self.assertEqual(zones[room]['entity_owner'], OWNER)
         await service.change_heating(dict(owner=room, field='minutes', value=1))
         await service.change_heating(dict(owner=room, field='target', value=22))
+        status = service.heating_controls()['zones'][room]
+        self.assertEqual(status['override_target_c'], 22)
+        self.assertEqual(status['equipment_targets'], {OWNER: 20})
+        self.assertEqual(status['applied_c'], 20)
         manual = self.book.value['zones'][room]
         self.assertEqual(heating_members(self.book.value), {OWNER, relay})
         self.assertEqual(active_heating(self.book.value, self.options, relay, self.clock), manual)

@@ -101,12 +101,13 @@ class GatewayService:
 
     def heating_control(self, room, members, options, book, now, names):
         area = room.removeprefix('room:') if room.startswith('room:') else None
-        thermostats, relay_states = {}, {}
+        thermostats, relay_states, equipment_states = {}, {}, {}
         lower, upper, steps = [], [], []
         controlling_room = False
         for owner, (row, binding) in members.items():
             native = self.source.report(binding[0]) or {}
             state, attrs = native.get('state'), native.get('attributes', {})
+            equipment_states[owner] = state
             controlling = row['mode'] == 'controlling' and device_mode(options, owner) == 'controlling'
             if len(binding) == 2:
                 relay_states[owner] = state if state in ('on', 'off') else None
@@ -133,18 +134,20 @@ class GatewayService:
         planned = room_target if room_target is not None else self.single_heating_value(
             row.get('planned_target_c') for row, _ in members.values())
         applied = self.single_heating_value(thermostats.values()) if None not in thermostats.values() else None
-        if active and relay_states.keys() & active.get('bindings', {}).keys():
-            applied = active['target_c']
         anchor = min(thermostats, default=room)
         name = names.get(area, area) if area else next(iter(members.values()))[0]['name']
         return dict(name=name, area_id=area, area_name=names.get(area), entity_owner=anchor,
             target_c=active['target_c'] if active else planned, planned_target_c=planned,
+            override_target_c=active['target_c'] if active else None,
+            scheduled_heating={owner: row.get('scheduled_heating') for owner, (row, _) in members.items()},
+            equipment_names={owner: row['name'] for owner, (row, _) in members.items()},
             room_target_c=active['target_c'] if active and room_target is not None else room_target,
             expires_at=active['expires_at'] if active else None, applied_c=applied,
             min_c=max(lower, default=None), max_c=min(upper, default=None),
             step=steps[0] if len(steps) == 1 else .1,
             minutes=book['zones'].get(room, {}).get('minutes', DEFAULT_MINUTES),
-            controlling=controlling_room, relay_states=relay_states, equipment_targets=thermostats)
+            controlling=controlling_room, relay_states=relay_states, equipment_targets=thermostats,
+            equipment_states=equipment_states)
 
     @staticmethod
     def single_heating_value(values):

@@ -636,7 +636,11 @@ class AppEngine:
                                 command = slot_command(slot or {}, device['key'])
                             except ValueError:
                                 continue
-                            if command.get('type') == 'setpoint':
+                            if command.get('type') == 'heating_schedule':
+                                device['scheduled_heating'] = command['heating']
+                            elif command.get('type') == 'switch_schedule':
+                                device['scheduled_heating'] = command['on_seconds'] > 0
+                            elif command.get('type') == 'setpoint':
                                 device['planned_target_c'] = command['target_c']
                                 if 'room_target_c' in command:
                                     device['planned_room_target_c'] = command['room_target_c']
