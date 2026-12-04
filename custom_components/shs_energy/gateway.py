@@ -22,6 +22,7 @@ from homeassistant.util.json import json_loads
 from .configuration import (area_name_by_id, entity_area_id, entity_area_id_by_id,
                             entity_display_name_by_id, resolved_options)
 from .recorder_source import RecorderSource
+from .shs_core.command_journal import OffTemperature
 from .shs_core.household_ports import HouseholdReadError, ConfigurationChanged
 from .gateway_wire import ProjectionAssembly, filter_sources
 from .shs_wire.protocol import admit, offer
@@ -45,8 +46,9 @@ from .shs_core.device_gateway import DeviceGateway, DeviceIntent
 from .shs_core.device_operations import ControlDeadlineError, ControlObservationError, PowerHistoryError, HeatingDeferred
 from .shs_core.gateway_journal import AdmissionPending, ConfigurationPending, GatewayJournal, GatewayConflict, digest
 from .shs_core.gateway_service import GatewayService, AppConnection
+from .shs_core.ev_charge_override import EvChargeOverride
 from .shs_core.heating_overrides import (HeatingOverrides, active_heating, heating_binding,
-    heating_members, relay_heat, room_temperature)
+    heating_members, heating_room, relay_heat, room_temperature)
 from .shs_core.gateway_stream import GatewayCommands, GatewayOperations, GatewayRecord, GatewayStream
 from .shs_core.execution_configuration import ExecutionConfiguration
 from .shs_core.source_admission import (validate_bindings, ordered, FACT_ATTRIBUTES, native_pool_idle, owned_device_sources,
@@ -66,6 +68,23 @@ SOCKETS = 'shs_energy_gateway_sockets'
 
 def wire(value):
     return json_loads(json_bytes(value))
+
+
+def observed_current(native):
+    """The car's reported current, even outside the range it allows right now.
+
+    When a Tesla stops charging, Tessie lowers the allowed maximum (to 5 A)
+    while the reported setting stays at its last value. Validating that
+    reading against the new range faulted the charger at the end of every
+    charge above 5 A (20 November 2026). Commands are still range checked.
+    """
+    try:
+        return float(canonical_metadata(native['state'], native['attributes']))
+    except ValueError:
+        value = float(native['state'])
+        if not isfinite(value) or value < 0:
+            raise
+        return value
 
 
 class HomeAssistantSource:
@@ -137,6 +156,9 @@ class HomeAssistantSource:
         h = self.hass
         registry = er.async_get(h)
         entities = self.entities if entities is None else entities
+        thermometers = {state.entity_id: entry for state in h.states.async_all()
+            if state.entity_id.startswith('sensor.') and (getattr(state, 'attributes', None) or {}).get('device_class') == 'temperature'
+            and (entry := registry.async_get(state.entity_id)) is not None}
         return wire(dict(options=self.configuration.options(),
             configuration_authority={**{key:self.configuration.value[key] for key in ('revision','digest')},
                 'verification_revisions':self.configuration.value.get('verification_revisions', {})},
@@ -144,6 +166,18 @@ class HomeAssistantSource:
                       timezone=h.config.time_zone, temperature_unit=h.config.units.temperature_unit),
             observed_entities=sorted(entities), entity_ids=[s.entity_id for s in h.states.async_all()], entity_names=entity_display_name_by_id(h),
             area_names=area_name_by_id(h), entity_areas=entity_area_id_by_id(h),
+            # Home Assistant's permanent ID of each temperature sensor and of each
+            # entity the settings name, so the app follows a rename of any of them.
+            entity_registry_ids={entity:identity for entity, entry in {**{entity: registry.async_get(entity) for entity in sorted(entities)},
+                **thermometers}.items() if entry is not None and (identity:=getattr(entry, 'id', None))},
+            # Which physical device each temperature sensor is part of, and which
+            # of them Home Assistant marks as diagnostic: a device's own internal
+            # temperature. A room's further thermometers must be other devices
+            # that measure the room, not a second reading from its probe's own
+            # chip, which fails with it.
+            entity_device_ids={entity:device for entity, entry in thermometers.items() if (device:=getattr(entry, 'device_id', None))},
+            diagnostic_entities=sorted(entity for entity, entry in thermometers.items()
+                if getattr(getattr(entry, 'entity_category', None), 'value', getattr(entry, 'entity_category', None)) == 'diagnostic'),
             platforms={entity:item.platform for entity in entities if (item:=registry.async_get(entity))}))
 
     def sources(self):
@@ -236,6 +270,23 @@ class HomeAssistantSource:
     def invalidate(self):
         self.service.invalidate_configuration()
 
+    async def follow_rename(self, old, new):
+        """Keep SHS's captured device settings with an entity Home Assistant renamed.
+
+        Without this, a device SHS controls would keep its baseline under a name
+        that no longer exists and its commands could not be checked against it.
+        Only names change; nothing is released or commanded.
+        """
+        physical = self.service.physical
+        if physical is None:
+            return
+        try:
+            async with physical.lock:
+                if await physical.ownership.follow_renames({old: new}):
+                    _LOGGER.info('SHS captured device settings follow %s renamed to %s', old, new)
+        except Exception:
+            _LOGGER.exception('SHS could not follow the rename of %s to %s in its captured device settings', old, new)
+
     async def capture_configuration(self):
         # Retire ownership before acknowledging the new mode, even if the next
         # edit returns the device to Controlling before the app evaluates it.
@@ -275,12 +326,13 @@ class HomeAssistantSource:
     async def request(self, operation, body):
         fields = {'credentials':set(),
             'admission':{'revision','bindings','pool_pause'}, 'live':{'after'},
-            'catalog':set(), 'device_room':{'device_key','meters','area_id'},
+            'catalog':set(), 'probe_sources':{'entities'}, 'device_room':{'device_key','meters','area_id'},
             'battery_capacity':set(), 'planning_power_bounds':{'mappings'},
-            'planning_device_draws':{'mappings'},
+            'planning_device_draws':{'mappings'}, 'vehicle_readiness':set(),
             'configure':{'expected_revision','revision','options','digest'},
             'statistics':{'start','end','entities','period','units','kinds'},
-            'states':{'start','end','entities','with_attributes'}, 'forecast':{'entity'}}
+            'states':{'start','end','entities','with_attributes'}, 'forecast':{'entity'},
+            'entity_names':{'registry_ids'}}
         if operation == 'battery_capacity' and type(body) is dict and set(body) == {'charge_run'}:
             published = body['charge_run']
             if (type(published) is not dict or set(published) != {'run', 'want_w'}
@@ -295,6 +347,19 @@ class HomeAssistantSource:
             self.charge_run = None
         if operation == 'credentials':
             return dict(self.entry.data)
+        if operation == 'vehicle_readiness':
+            return await self.service.stream.call('load_record', 'ev_readiness')
+        if operation == 'entity_names':
+            # The entity that now has each permanent ID, for the app to follow a rename.
+            if not isinstance(body['registry_ids'], list) or any(not isinstance(item, str) for item in body['registry_ids']):
+                raise ValueError('Invalid registry IDs')
+            registry = er.async_get(self.hass)
+            return {identity: entity for identity in body['registry_ids']
+                    if (entity := er.async_resolve_entity_id(registry, identity)) and entity != identity}
+        if operation == 'probe_sources':
+            if not isinstance(body['entities'], list) or any(not isinstance(entity, str) for entity in body['entities']):
+                raise ValueError('Invalid probe source entities')
+            return await self.history.probe_sources(set(body['entities']))
         if operation in ('planning_power_bounds', 'planning_device_draws'):
             # Planning and final dispatch share the same retained electrical
             # evidence. A quiet/currently limited sensor is not an ON rating.
@@ -714,6 +779,66 @@ class HomeAssistantSource:
                 return True
         return False
 
+    @staticmethod
+    def _latest_dispatched(row):
+        return max((effect for effect in row.get('effects', {}).values() if effect.get('dispatch_through') is not None),
+                   key=lambda effect:effect['order'], default=None)
+
+    def ev_change_in_flight(self, identity):
+        """The car's last sent change until its control and meter confirm it.
+
+        The capacity journal settles a change once the control reports it and
+        the car's meter reports afterwards. Until then neither the setting nor
+        the meter shows what the car draws (Tessie lags about 40 seconds).
+        """
+        effect = self._latest_dispatched(self.capacity['devices'].get(identity, {}))
+        if effect is None or effect.get('status') != 'service_returned':
+            return None
+        sent = effect.get('dispatched_ms')
+        now = datetime.now(timezone.utc).timestamp() * 1000
+        if sent is not None and now - sent >= run_priority.EV_HOLD_MS:
+            # A charger meter that reports only when its reading changes never
+            # settles a steady new current. Past the car's slowest observed
+            # response, its measured draw is what it draws (20 November 2026:
+            # held at 5 A for minutes with capacity for 12 A).
+            return None
+        if sent is not None and self.ev_draw_confirms(effect, sent):
+            # The meter shows the car drawing what it was sent: it has landed.
+            # A resend of the same current otherwise restarted this hold and
+            # pinned the car at 5 A (20 November 2026).
+            return None
+        return effect
+
+    def ev_draw_confirms(self, effect, sent_ms):
+        """The car's meter, reported after the send, shows the sent current within one ampere."""
+        sensor = effect.get('sensor')
+        report = self.report(sensor) if sensor else None
+        try:
+            reported = datetime.fromisoformat(report['last_reported']).timestamp() * 1000
+            draw = self.measured_control_power(sensor)
+        except (ControlObservationError, ValueError, KeyError, TypeError):
+            return False
+        return reported > sent_ms and abs(draw - effect['after_w']) <= EV_WATTS_PER_AMP
+
+    def command_in_flight(self, entity, value):
+        """A car current SHS sent moments ago that the car has not reported yet."""
+        now = datetime.now(timezone.utc).timestamp() * 1000
+        for row in self.capacity['devices'].values():
+            effect = self._latest_dispatched(row)
+            if (effect is None or effect.get('logical') != 'ev' or effect['changed'] != entity
+                    or effect.get('status') != 'service_returned' or effect.get('acknowledged') is not None
+                    or effect.get('dispatched_ms') is None or now - effect['dispatched_ms'] >= run_priority.RESPONSE_MS):
+                continue
+            # After the equipment response window it is asked again.
+            sent = effect['controls'].get(entity)
+            try:
+                if float(sent) == float(value):
+                    return True
+            except (TypeError, ValueError):
+                if sent == value:
+                    return True
+        return False
+
     def lowers_heating_target(self, entity, value):
         state = self.report(entity)
         if not state or state['state'] != 'heat':
@@ -727,8 +852,11 @@ class HomeAssistantSource:
                 settled_order = row.get('settled', {}).get('order', -1)
                 for effect in row['effects'].values():
                     controls = effect['controls']
-                    if effect['order'] > settled_order and entity in controls and value > finite(controls[entity]):
-                        return False
+                    if effect['order'] > settled_order and entity in controls:
+                        pending = controls[entity]
+                        # Heat activation reserves the peak but sets no numerical target.
+                        if pending != 'heat' and value > finite(pending):
+                            return False
         except (TypeError, ValueError):
             return False
         return True
@@ -772,7 +900,8 @@ class HomeAssistantSource:
 
     def describe_command(self, command):
         action = command.action
-        if action.service == 'turn_off' or action.service == 'set_hvac_mode' and action.value == 'off':
+        if (action.service == 'turn_off' or action.service == 'set_hvac_mode' and action.value == 'off'
+                or isinstance(action, OffTemperature)):
             return self.describe_stop(action.entity)
         value = action.service.removeprefix('turn_') if action.service in ('turn_on', 'turn_off') else action.value
         effect = self.describe_import(command.device, action.entity, value)
@@ -823,6 +952,8 @@ class HomeAssistantSource:
                 # current mapping just as scheduled device execution does.
                 options = self.options()
                 mappings = options.get('device_control_mappings', {})
+            if entity == options.get('ev_target_soc_entity'):
+                return None  # The car's charge limit draws nothing.
             switch = options['ev_charge_switch_entity']
             ev = [(key,m) for key,m in mappings.items() if m.get('control_type') == 'variable_power'
                   and m.get('control_entity_id') and (not record or m.get('control_entity_id') in record['originals'])]
@@ -837,7 +968,7 @@ class HomeAssistantSource:
                     'controls':{switch:'off'},'sensor':sensor}
             if self.report(current)['attributes'].get('unit_of_measurement') != 'A':
                 raise ValueError('EV current control must report amperes')
-            controls = {switch:self.report(switch)['state'], current:float(canonical_metadata(self.report(current)['state'],self.report(current)['attributes']))}
+            controls = {switch:self.report(switch)['state'], current:observed_current(self.report(current))}
             if controls[switch] not in ('on','off'):
                 raise ValueError('EV charging switch is unavailable for house import accounting')
             identity = capacity_key('ev', controls)
@@ -878,7 +1009,8 @@ class HomeAssistantSource:
 
     def check_command(self, command):
         action = command.action
-        if action.service == 'turn_off' or action.service == 'set_hvac_mode' and action.value == 'off':
+        if (action.service == 'turn_off' or action.service == 'set_hvac_mode' and action.value == 'off'
+                or isinstance(action, OffTemperature)):
             return
         if action.service == 'set_temperature' and self.lowers_heating_target(action.entity, action.value):
             return
@@ -991,10 +1123,12 @@ class HomeAssistantSource:
             start = int(datetime.fromisoformat(value['parameters']['start']).timestamp() * 1000)
             current = start <= now_ms < start + run_priority.QUARTER_MS
             run = value['parameters'].get('run') if current else None
+        live = self.ev_override_live()
         if own is None:
             # Another owner's decision may count on the car only while its own
             # executor could act on the result right now.
-            if device_mode(options, 'ev') != 'controlling' or not current or value['parameters']['current_a'] <= 0:
+            if (device_mode(options, 'ev') != 'controlling' or not current
+                    or value['parameters']['current_a'] <= 0 and live is None):
                 return None
             try:
                 intent = DeviceIntent.parse(value)
@@ -1009,16 +1143,19 @@ class HomeAssistantSource:
                 entity, minimum = self.flexible_ev(options, record)
                 switch = options['ev_charge_switch_entity']
                 physical.actuator_state(entity)
-                ev_current_ceiling(intent.parameters['current_a'] * EV_WATTS_PER_AMP,
-                    self.report(entity)['attributes'], minimum)
-                if physical.actuator_state(switch).state != 'on':
+                requested = live['current_a'] if live else intent.parameters['current_a']
+                ev_current_ceiling(requested * EV_WATTS_PER_AMP, self.report(entity)['attributes'], minimum)
+                starting = physical.actuator_state(switch).state != 'on'
+                # A charge override that needs full power claims its share
+                # before it starts, so heaters and battery charging yield.
+                if starting and not (live and live['urgent']):
                     return None
                 # These inputs are required by execute_ev before it can reduce.
                 if physical.state(options['ev_connected_entity']).state not in ('on', 'off', 'true', 'false', 'connected', 'disconnected'):
                     return None
                 physical.fraction(options['ev_soc_entity'])
                 physical.fraction(options['ev_target_soc_entity'])
-                own = dict(entity=entity, switch=switch, requested=intent.parameters['current_a'], minimum=minimum)
+                own = dict(entity=entity, switch=switch, requested=requested, minimum=minimum, starting=starting)
                 return self._ev_candidate(own, run, now_ms)
             except (AdmissionPending, ControlObservationError, ValueError, KeyError, TypeError):
                 return None  # Missing evidence cannot promise that the car will yield.
@@ -1029,17 +1166,36 @@ class HomeAssistantSource:
         native = self.report(entity)
         effect = self.describe_import('ev', switch, 'on')
         draw = self.measured_control_power(effect['sensor'])
-        observed = float(canonical_metadata(native['state'], native['attributes']))
+        observed = observed_current(native)
         issued = finite(commanded_controls(self.capacity, effect['device'], issued_only=True).get(entity, observed))
         # An issued boost belongs to the run until priority reclaims it.
         wanted = max(own['requested'], min(issued, own.get('maximum', issued)))
         step = finite(native['attributes'].get('step') or 1)
+        # A car about to start is sized as it will be once its switch is on,
+        # holding its setting, so the start and the running share agree.
+        present = effect['after_w'] if own.get('starting') else effect['before_w']
+        # While its last change lands, the car holds the greater of that
+        # setting and its measured draw, also against the grid meter, and is
+        # not raised again. Otherwise the 5 s grid meter moving before the
+        # car's meter and readback reads as capacity freed or taken, and the
+        # current hunts (20 November 2026). Reductions still apply at once.
+        flight = self.ev_change_in_flight(effect['device'])
+        held = None if flight is None else flight['after_w']
         candidate = dict(owner='ev', kind='ev', identity=effect['device'], draw_w=draw, metered=True,
             want_w=wanted * EV_WATTS_PER_AMP, step_w=step * EV_WATTS_PER_AMP,
             scheduled_w=own['requested'] * EV_WATTS_PER_AMP,
-            floor_w=own['minimum'] * EV_WATTS_PER_AMP, present_w=effect['before_w'],
+            floor_w=own['minimum'] * EV_WATTS_PER_AMP, present_w=present if held is None else max(present, held),
             sources=(effect['sensor'], entity, switch),
-            key=('ev', native['state'], self.report(switch)['state'], draw, own['requested'], own['minimum'], own.get('maximum')))
+            key=('ev', native['state'], self.report(switch)['state'], draw, own['requested'], own['minimum'], own.get('maximum'), held))
+        if held is not None:
+            candidate.update(held_w=held, budget_draw_w=max(draw, held))
+        live = self.ev_override_live()
+        if live is not None:
+            # A manual charge override states its own urgency: it yields
+            # while its deadline allows and comes first once it needs full
+            # power (docs/ev-charge-override.md).
+            candidate['slack_h'] = live['slack_h']
+            return candidate
         if run is not None:
             # Only SHS's own reductions build a shortfall. A car that takes
             # less than an untrimmed setting allows is limiting itself.
@@ -1108,8 +1264,14 @@ class HomeAssistantSource:
         if not start <= now_ms < start + run_priority.QUARTER_MS or device_mode(options, owner) != 'controlling':
             return None
         command = parameters['commands'][key]
-        thermostat = command['type'] == 'setpoint' and 'room_target_c' in command
-        if not thermostat and command['type'] != 'room_relay':
+        model = next((m for m in parameters['models'] if m['key'] == key), {})
+        interval_heat = command['type'] == 'heating_schedule'
+        scheduled_switch = command['type'] == 'switch_schedule' and model.get('category') == 'heating'
+        thermostat = interval_heat or command['type'] == 'setpoint' and 'room_target_c' in command
+        if not thermostat and not scheduled_switch and command['type'] != 'room_relay':
+            return None
+        requested = command['heating'] if interval_heat else command['on_seconds'] == 900 if scheduled_switch else None
+        if requested is False:
             return None
         mapping = options['device_control_mappings'][key]
         if key in options.get('excluded_device_readings', ()):
@@ -1137,14 +1299,14 @@ class HomeAssistantSource:
             temperature = finite(attrs['current_temperature'])
             running = attrs.get('hvac_action') == 'heating'
             pause = record.get('heating_pause')
-            waiting = bool(pause) and pause.get('entity') == entity and temperature < finite(pause['target_c'])
+            waiting = bool(requested) or bool(pause) and pause.get('entity') == entity and temperature < finite(pause['target_c'])
         else:
             room = mapping['temperature_entity_id']
             observed = self.report(room)
             temperature = room_temperature(room, observed['state'], observed['attributes'],
                                            self.hass.config.units.temperature_unit)
             running = native['state'] == 'on'
-            waiting = not running and relay_heat(temperature, command['target_c'], native['state']) == 'on'
+            waiting = not running and (requested if scheduled_switch else relay_heat(temperature, command['target_c'], native['state']) == 'on')
         if not running and not waiting:
             return None  # An idle heater only contributes its measured draw.
         want = draw if running and draw > 0 else self.mapped_power_bound(mapping)
@@ -1185,7 +1347,7 @@ class HomeAssistantSource:
         else:
             reserved = self.import_required(exclude_devices=[candidate['identity'] for candidate in candidates],
                 reserved=[*self.heating_effects().values(), *claims],
-                house_w=max(0.0, house - sum(c['draw_w'] for c in candidates if c['metered'])))
+                house_w=max(0.0, house - sum(c.get('budget_draw_w', c['draw_w']) for c in candidates if c['metered'])))
             reserved -= self.discharge_credit(import_after_w=reserved + sum(c['want_w'] for c in candidates))
             self.priority_cache = (key, reserved)
             self.priority_passes += 1
@@ -1193,7 +1355,7 @@ class HomeAssistantSource:
         if grid is not None:
             # The grid meter also catches demand ahead of the gross-house
             # reading. Neither meter replaces the other.
-            other = max(other, grid - sum(c['draw_w'] for c in candidates))
+            other = max(other, grid - sum(c.get('budget_draw_w', c['draw_w']) for c in candidates))
         budget = limit - other
 
         # Recovery capacity the plan leaves unused is spent once across runs.
@@ -1237,6 +1399,8 @@ class HomeAssistantSource:
                 share = run_priority.step_down(max(candidate['present_w'], min(share, room)), candidate['step_w'])
                 if share < candidate['floor_w']:
                     share = 0.0
+            if 'held_w' in candidate:
+                share = min(share, candidate['held_w'])
             granted[owner] = share
             ceiling = share
             if owner == 'battery' and 'outlook' in candidate:
@@ -1319,6 +1483,8 @@ class HomeAssistantSource:
 
     def priority_condition(self, owner, result):
         """Execution evidence for a limited run that cannot finish where the plan put it."""
+        if owner == 'ev' and self.ev_override_live() is not None:
+            return None  # A manual charge override is not the plan's run; the planner never sees it.
         if not self.priority_must_move(owner):
             return None
         if owner == 'ev':
@@ -1347,8 +1513,29 @@ class HomeAssistantSource:
             if reserved and effect and effect.get('logical') not in reserved:
                 # A valid room request keeps its place while other equipment reduces.
                 raise HeatingDeferred('Making room for a heating override')
+            if self.priority_grants_ev(effect):
+                return
             detail = f' after {credit:.0f} W battery discharge' if credit else ''
             raise ControlDeadlineError(f'Waiting for house import capacity: {required:.0f} W required{detail}, {limit:.0f} W house limit')
+
+    def priority_grants_ev(self, effect):
+        """A running car's current within its live-priority share is admitted.
+
+        The share already funds an increase only from measurably free capacity.
+        Reserving the full peaks of the heaters it was shared with as well
+        refused increases while reductions passed, so the setting ratcheted
+        (20 November 2026).
+        """
+        switch = self.options().get('ev_charge_switch_entity')
+        if (effect is None or effect.get('logical') != 'ev' or effect['changed'] == switch
+                or effect['controls'].get(switch) != 'on' or (self.report(switch) or {}).get('state') != 'on'):
+            return False
+        try:
+            decision = self.priority_pass()
+        except (ControlObservationError, ValueError, KeyError, TypeError):
+            return False  # The whole-house check decides without complete live evidence.
+        granted = (decision or {}).get('granted', {}).get('ev')
+        return granted is not None and effect['after_w'] <= granted + 1e-6
 
     def discharge_credit(self, effect=None, import_after_w=0.0):
         """AC battery supply admission credits, as the plan's grid balance does.
@@ -1475,12 +1662,30 @@ class HomeAssistantSource:
                     return value
         return capped_intention(value,cap['maximum_w'])
 
+    def ev_override_live(self):
+        """The active manual charge override's live request, or None."""
+        store = getattr(self.service, 'ev_override', None)
+        if store is None or store.active is None or store.live is None:
+            return None
+        return store.live
+
+    def ev_override_newer(self, room_owner):
+        """Newest wins between a car override and a room override."""
+        live = self.ev_override_live()
+        if live is None:
+            return False
+        heating = self.service.heating
+        row = heating.value['zones'].get(heating_room(self.options(), room_owner), {}) if heating else {}
+        return live['started_at'] > row.get('started_at', '')
+
     def heating_cap_current(self, cap):
         heating = self.service.heating
         options = self.options()
         now = heating.now()
         if cap['owner'] not in heating.value['order']:
             return False
+        if cap['owner'] == 'ev' and all(self.ev_override_newer(owner) for owner in cap.get('heating', {})):
+            return False  # A newer charge override is not cut back for an older room.
         return any((active := active_heating(heating.value, options, owner, now))
                    and active['revision'] == revision
                    for owner, revision in cap.get('heating', {}).items())
@@ -1582,6 +1787,8 @@ class HomeAssistantSource:
                 if (active_heating(heating.value, options, owner, now)
                         or device_mode(options, owner) != 'controlling'):
                     continue
+                if owner == 'ev' and self.ev_override_newer(owner_request):
+                    continue  # Newest wins: a newer charge override keeps its power.
                 if owner == 'battery':
                     battery = self.service.battery
                     if battery.installation is not None:
@@ -2034,9 +2241,21 @@ class HomeAssistantSource:
             installed = battery.installation[3]
             if self.report(installed['battery_mode_entity'])['state'] in CHARGING_MODES:
                 exclude = self.battery_capacity_key(installed)
+        available = requested
+        live = self.ev_override_live()
+        if exclude is not None or live is not None and live['urgent']:
+            # Counting on that charge is a live-priority decision. Start only
+            # at the share the running car keeps: when a more pressing battery
+            # keeps its charge, the car would be stopped again at the next
+            # evaluation (start/stop every few seconds, 20 November 2026).
+            decision = self.priority_pass(ev=dict(entity=entity, switch=switch, requested=requested,
+                                                  minimum=minimum, starting=True))
+            if decision is not None and 'ev' in decision['granted']:
+                available = min(requested, ev_current_ceiling(decision['granted']['ev'], native['attributes'], minimum))
+                if available == 0:
+                    return 0.0
         limit = self.house_import_limit()
         reserved = self.heating_effects()
-        available = requested
         while available >= minimum and available > 0:
             watts = available * EV_WATTS_PER_AMP
             desired = {**effect, 'after_w':watts, 'possible_w':watts,
@@ -2066,9 +2285,10 @@ class HomeAssistantSource:
                 return scheduled
             effect = self.describe_import('ev', switch, 'on')
             identity, sensor = effect['device'], effect['sensor']
-            if hold_increase:
+            # A boost waits, like any increase, until the last change has landed.
+            if hold_increase or self.ev_change_in_flight(identity) is not None:
                 native = self.report(entity)
-                observed = float(canonical_metadata(native['state'], native['attributes']))
+                observed = observed_current(native)
                 issued = commanded_controls(self.capacity, identity, issued_only=True)
                 maximum = min(maximum, max(scheduled, finite(issued.get(entity, observed))))
             if identity in self.capacity.get('coordination', {}).get('caps', {}):
@@ -2094,7 +2314,7 @@ class HomeAssistantSource:
             if available <= scheduled:
                 return scheduled
             native = self.report(entity)
-            if available <= float(canonical_metadata(native['state'], native['attributes'])):
+            if available <= observed_current(native):
                 # The old charging envelope must remain reserved for other
                 # writers, but cannot force a small reduction down to nominal.
                 return available
@@ -2183,11 +2403,19 @@ class HomeAssistantSource:
         def metadata_changed(event):
             if self.closed:
                 return
+            old, new = event.data.get('old_entity_id'), event.data.get('entity_id')
+            rename = ((old, new) if event.event_type == er.EVENT_ENTITY_REGISTRY_UPDATED
+                      and event.data.get('action') == 'update' and old and new and old != new else None)
             self.collect_power_history()
-            if self.metadata_unchanged():
+            if rename is None and self.metadata_unchanged():
                 return
             self.service.invalidate_context()
-            self.entry.async_create_background_task(self.hass, self.refresh_configuration(), name='shs_gateway_configuration')
+            async def refresh():
+                # Captured settings take the new name before the new context settles.
+                if rename is not None:
+                    await self.follow_rename(*rename)
+                await self.refresh_configuration()
+            self.entry.async_create_background_task(self.hass, refresh(), name='shs_gateway_configuration')
         @callback
         def group_changed(change, entry):
             if entry.domain == 'group':
@@ -2226,6 +2454,7 @@ async def open_gateway(hass, entry):
     source = HomeAssistantSource(hass, entry)
     service = GatewayService(stream, identity, source)
     service.heating = HeatingOverrides(GatewayRecord(stream, 'heating_overrides'), service.heating_changed)
+    service.ev_override = EvChargeOverride(GatewayRecord(stream, 'ev_charge_override'), service.heating_changed)
     source.service = service
     source.configuration = ExecutionConfiguration(GatewayRecord(stream,'execution_configuration'),
         source.invalidate, source.capture_configuration)
@@ -2243,6 +2472,7 @@ async def open_gateway(hass, entry):
         authorize=service.authorize_device, before_external=source.external_ready,
         operations=GatewayOperations(stream, service.session), capacity=source, heating=service.heating,
         configuration_pending=service.admission_pending, control_notices=source.control_notices)
+    service.physical.ev_override = service.ev_override
     now = lambda:int(datetime.now(timezone.utc).timestamp()*1000)
     service.battery = BatteryGateway(stream,service.physical,source.options,source.report,now,
         authorize=service.authorize,session=service.session,context=service.context, coordinate=source.coordinate_battery,
@@ -2250,6 +2480,7 @@ async def open_gateway(hass, entry):
     try:
         await source.configuration.load(dict(entry.options))
         await service.heating.load(source.options())
+        await service.ev_override.load()
         admission = await stream.call('load_record','source_admission')
         if admission is not None:
             source.install_bindings(admission)

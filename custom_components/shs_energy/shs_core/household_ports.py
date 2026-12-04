@@ -38,6 +38,10 @@ class HomeFacts:
 
 
 class HistorySource(Protocol):
+    async def vehicle_readiness(self) -> dict | None: ...
+
+    async def probe_sources(self, entities: set[str]) -> dict: ...
+
     async def statistics(self, start: datetime, end: datetime, entities: set[str],
                          period: str, units: dict | None, kinds: set[str]) -> dict: ...
 
@@ -67,3 +71,13 @@ class HouseholdPorts:
     spawn: Callable[[Coroutine, str], Any]
     electrical_power_bounds: Callable[[dict[str, dict]], Awaitable[dict[str, float | None]]]
     electrical_device_draws: Callable[[dict[str, dict]], Awaitable[dict[str, dict]]]
+    # Each room's dated list of thermometers (room_thermometers). A host that
+    # keeps none gives every room its present thermometer for all time, as before.
+    room_thermometers: Callable[[], dict] = dict
+    # Told after each room catalogue upload whether this backend reads the
+    # lists. A host gives a backend that does not none of them, so that
+    # backend goes on reading every room exactly as it did before.
+    room_thermometer_support: Callable[[bool], None] = lambda supported: None
+    # Each room's further thermometers (room_thermometers, "further"). A host
+    # that keeps none reads every room from its own sensor alone, as before.
+    room_thermometer_groups: Callable[[], dict] = dict

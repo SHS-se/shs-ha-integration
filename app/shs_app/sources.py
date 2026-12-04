@@ -139,9 +139,15 @@ class RemoteHistory:
         with self.profiler.measure(name):
             return await self.gateway.call('source', {'operation':operation, 'body':body})
 
+    async def vehicle_readiness(self):
+        return await self.source('vehicle_readiness', {})
+
     async def statistics(self, start, end, entities, period, units, kinds):
         return await self.source('statistics', dict(start=start.isoformat(), end=end.isoformat(),
             entities=sorted(entities), period=period, units=units, kinds=sorted(kinds)))
+
+    async def probe_sources(self, entities):
+        return await self.source('probe_sources', {'entities':sorted(entities)})
 
     async def states(self, start, end, entities, *, with_attributes):
         rows = await self.source('states', dict(start=start.isoformat(), end=end.isoformat(),

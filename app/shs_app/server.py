@@ -15,6 +15,8 @@ from .companion import install
 from .storage import Diagnostics
 from .database_census import DatabaseCensus
 from .profiling import AppProfiler, profiled
+from .projection import PlanView
+from shs_core.app_projection import schedule
 from .logging_config import configure_logging, ConnectionLog
 from shs_core.connection_health import ConnectionHealth, RetryBackoff
 from shs_core.api import ShsConnectionError, connection_trace
@@ -37,6 +39,7 @@ class Dashboard:
         self.storage_census = DatabaseCensus()
         self.connection = {"state": "connecting", "message": "Connecting to Home Assistant"}
         self.snapshot = None
+        self.schedule = PlanView(lambda plan, state: schedule(plan, {'state':state}))
         self.system = {"sampled_at": None, "resources": None, "error": None, "database": None}
         self.companion = {"state": "not_requested", "message": "Companion installation is controlled in the app's Home Assistant configuration."}
         self.app_info = None
@@ -58,7 +61,7 @@ class Dashboard:
     def publish_runtime(self, value):
         with self.profiler.measure('dashboard_build'):
             from math import isfinite
-            from shs_core.app_projection import schedule, attention_links
+            from shs_core.app_projection import attention_links
             engine = self.engine
             values = value['values']
             operation = values['operational_status']
@@ -68,7 +71,7 @@ class Dashboard:
                     'reason':'The saved schedule is available. New controller decisions wait for queued observations to be accounted.'}
             entry = {'id':engine.identity['entry_id'], 'title':'Smart Home Solutions', 'state':'loaded',
                 'accuracy':values['forecast_accuracy'], 'accuracy_error':values['forecast_accuracy_error'], 'input_accuracy':values['input_accuracy'],
-                'operation':operation, 'schedule':schedule(values['optimisation_plan'],operation),
+                'operation':operation, 'schedule':self.schedule.get(values['optimisation_plan'],operation['state']),
                 'controllers':value['controllers'] if engine.started else {}, 'attention':attention_links(values['attention_items'],engine.identity['entry_id'],engine.household.client.base_url),
                 'measurements':{}}
             if not engine.started and self.snapshot:

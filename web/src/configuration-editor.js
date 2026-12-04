@@ -63,7 +63,7 @@ class ShsEnergyConfigPanel extends HTMLElement {
     this._savingDeviceKey = "";
     this._deviceErrors = {};
     this._roomDrafts = new Map();
-    this._doorways = [];
+    this._doorwayDraft = null;
     this._error = "";
     this._notice = "";
     this._entryId = new URLSearchParams(window.location.search).get("config_entry");
@@ -189,6 +189,7 @@ class ShsEnergyConfigPanel extends HTMLElement {
 
   get _dirty() {
     return JSON.stringify(this._draft) !== JSON.stringify(this._savedDraft)
+      || Boolean(this._doorwayDraft)
       || this._roomDrafts?.size > 0
       || [...(this._deviceDrafts?.keys() || [])].some(key => this._deviceDirty(key));
   }
@@ -568,6 +569,8 @@ class ShsEnergyConfigPanel extends HTMLElement {
   _discard() {
     this._draft = this._clone(this._savedDraft);
     this._roomDrafts?.clear();
+    this._doorwayDraft = this._doorwayForm = this._doorwaySaveRequest = null;
+    this._doorwayError = "";
     this._error = "";
     this._discovery = null;
     this._notice = "Changes discarded.";
@@ -774,6 +777,18 @@ class ShsEnergyConfigPanel extends HTMLElement {
       this._render();
       return;
     }
+    if (element.dataset.groupThermometer !== undefined) {
+      // Kept through the editor's own refreshes; nothing is saved until the button is pressed.
+      this._groupDraft = {room: element.dataset.roomKey, source: element.value};
+      return;
+    }
+    if (element.dataset.roomHumidity !== undefined) {
+      this._humidityDraft = {room: element.dataset.roomKey, source: element.value, revision: this._data.revision};
+      this._humidityError = null;
+      this._render();
+      this.shadowRoot.querySelector("[data-room-humidity]")?.focus();
+      return;
+    }
     if (element.dataset.standaloneProbe !== undefined) {
       const room = element.dataset.roomKey;
       this._standaloneProbeDraft = {room, source: element.value, revision: this._data.revision};
@@ -881,11 +896,46 @@ class ShsEnergyConfigPanel extends HTMLElement {
       this._render();
       this.shadowRoot.querySelector(".workspace-detail h2")?.focus();
     }
+    else if (action === "open-room-group") {
+      this._doorwayForm = null;
+      this._selectedRoom = button.dataset.roomKey;
+      this._tab = "rooms";
+      this._render();
+      const group = this.shadowRoot.querySelector(".thermometer-group");
+      group?.scrollIntoView({block: "center"});
+      (group?.querySelector("[data-group-thermometer]") || group?.querySelector("h4"))?.focus();
+    }
+    else if (action === "open-room-humidity") {
+      this._doorwayForm = null;
+      this._selectedRoom = button.dataset.roomKey;
+      this._tab = "rooms";
+      this._render();
+      const panel = this.shadowRoot.querySelector("[data-room-humidity-panel]");
+      panel?.scrollIntoView({block: "center"});
+      panel?.querySelector("[data-room-humidity]")?.focus();
+    }
     else if (action === "save-room-probe") {
       void this._saveRoomProbe(button.dataset.roomKey);
     }
+    else if (action === "save-room-humidity") {
+      void this._saveRoomHumidity(button.dataset.roomKey);
+    }
+    else if (action === "redate-room-thermometer" || action === "remove-room-thermometer") {
+      void this._changeRoomThermometer(action.replaceAll("-", "_"), button.dataset.roomKey, Number(button.dataset.index));
+    }
+    else if (action === "add-room-group-thermometer" || action === "remove-room-group-thermometer" || action === "redate-room-group-thermometer") {
+      void this._changeRoomGroup(action.replaceAll("-", "_"), button.dataset.roomKey,
+        button.dataset.index === undefined ? null : Number(button.dataset.index));
+    }
     else if (action === "open-doorway-form") {
       this._doorwayForm = { room: button.dataset.roomKey, connectedRoom: "" };
+      this._render();
+      this.shadowRoot.querySelector('[data-doorway-field="connectedRoom"]')?.focus();
+    }
+    else if (action === "edit-doorway") {
+      const index = Number(button.dataset.index);
+      const room = button.dataset.roomKey;
+      this._doorwayForm = {room, index, connectedRoom: this._roomConnections()[index].rooms.find(key => key !== room)};
       this._render();
       this.shadowRoot.querySelector('[data-doorway-field="connectedRoom"]')?.focus();
     }
@@ -893,16 +943,27 @@ class ShsEnergyConfigPanel extends HTMLElement {
       if (action === "add-doorway") {
         const {room, connectedRoom} = this._doorwayForm;
         if (!this._availableDoorwayRooms(room).includes(connectedRoom)) return;
-        this._doorways.push({rooms: [room, connectedRoom]});
+        const edges = this._clone(this._roomConnections());
+        const edge = {rooms: [room, connectedRoom]};
+        if (this._doorwayForm.index == null) edges.push(edge);
+        else edges[this._doorwayForm.index] = edge;
+        this._editRoomConnections(edges);
       }
       this._doorwayForm = null;
       this._render();
       this.shadowRoot.querySelector('[data-action="open-doorway-form"]:enabled, [data-action="remove-doorway"]')?.focus();
     }
     else if (action === "remove-doorway") {
-      this._doorways.splice(Number(button.dataset.index), 1);
+      this._editRoomConnections(this._roomConnections().filter((_, index) => index !== Number(button.dataset.index)));
+      this._doorwayForm = null;
       this._render();
       this.shadowRoot.querySelector('[data-action="open-doorway-form"]')?.focus();
+    }
+    else if (action === "save-room-connections") void this._saveRoomConnections();
+    else if (action === "discard-room-connections") {
+      this._doorwayDraft = this._doorwayForm = this._doorwaySaveRequest = null;
+      this._doorwayError = "";
+      void this._load(false);
     }
     else if (action === "add-field") { this._added.add(button.dataset.token); this._render(); }
     else if (action === "remove-field") this._removeField(button.dataset.scope, button.dataset.fieldKey, button.dataset.deviceKey);
@@ -1390,6 +1451,20 @@ class ShsEnergyConfigPanel extends HTMLElement {
         else {
           optional.push(`<button class="text" data-action="add-field" data-token="${this._escape(token)}">Add ${this._escape(field.label.toLowerCase())}</button>`);
         }
+        // A heated room's probe is edited here, so its further thermometers are
+        // reached from here too. They belong to the room and are kept with it.
+        if (scope === "mapping" && field.key === "temperature_entity_id" && populated) {
+          const device = (this._data.devices || []).find(item => item.key === deviceKey);
+          const room = device ? this._deviceRoom(device) : "";
+          if (room) optional.push(`<button class="text" data-action="open-room-group" data-room-key="${this._escape(room)}">Add another room thermometer</button>`);
+        }
+        // The room's humidity sensor belongs to the room too, and is reached from here.
+        if (scope === "mapping" && field.key === "temperature_entity_id") {
+          const device = (this._data.devices || []).find(item => item.key === deviceKey);
+          const room = device ? this._deviceRoom(device) : "";
+          const set = room && this._data.configuration?.rooms?.[room]?.humidity_entity_id;
+          if (room) optional.push(`<button class="text" data-action="open-room-humidity" data-room-key="${this._escape(room)}">${set ? "Change room humidity sensor" : "Add room humidity sensor"}</button>`);
+        }
       }
     }
     return `<div class="field-grid">${visible.join("")}</div>${optional.length ? `<details class="compact" data-open-key="optional:${this._escape(scope + deviceKey + fields[0]?.key)}"><summary>Add a setting</summary>${optional.join("")}</details>` : ""}`;
@@ -1697,19 +1772,23 @@ class ShsEnergyConfigPanel extends HTMLElement {
         ${room ? `<div class="workspace-panel"><h3>Temperature probe</h3>
           ${target ? `<p>${this._escape(probe || "No room temperature probe shown")}</p>
             <button type="button" class="text" data-action="edit-field" data-field-token="${this._escape(target.token)}">Edit room temperature probe</button>`
-            : this._data.room_connections ? this._renderStandaloneRoomProbe(room, probe)
-            : `<p>${this._escape(probe || "No room temperature probe shown")}</p>`}</div>
+            : this._renderStandaloneRoomProbe(room, probe)}
+          ${this._renderRoomThermometers(room)}
+          ${this._renderRoomGroup(room, probe)}</div>
+          ${this._renderRoomHumidity(room)}
           ${this._renderRoomConnections(room, rooms)}
           <div class="workspace-panel"><h3>Devices</h3>
           ${devices.length ? devices.map(device => `<button type="button" class="text" data-action="edit-device" data-device-key="${this._escape(device.key)}">${this._escape(device.name)}</button>`).join("") : "<p>No SHS devices in this room.</p>"}</div>`
-          : "<p>No Home Assistant rooms found.</p>"}
+          : `<p>No Home Assistant rooms found.</p>${this._renderRoomConnections("", rooms)}`}
       </section></div>`;
   }
 
   _renderStandaloneRoomProbe(room, probe) {
+    // A device's own internal temperature, such as a thermometer's chip, is not
+    // the room's. It is only listed when it is already the probe, so it can be changed.
     const choices = (this._data.entities || []).filter(entity => entity.area_id === room &&
       entity.domain === "sensor" && entity.device_class === "temperature" &&
-      entity.state_class === "measurement" && entity.unit === "°C");
+      entity.state_class === "measurement" && entity.unit === "°C" && (!entity.diagnostic || entity.entity_id === probe));
     const current = this._standaloneProbeDraft?.room === room ? this._standaloneProbeDraft.source : probe || "";
     const error = this._standaloneProbeError?.room === room ? this._standaloneProbeError.message : "";
     const selected = choice => choice === current ? "selected" : "";
@@ -1717,23 +1796,237 @@ class ShsEnergyConfigPanel extends HTMLElement {
       <select data-standalone-probe data-room-key="${this._escape(room)}" ${error ? 'aria-invalid="true" aria-describedby="room-probe-error"' : ""}>
         <option value="">No probe</option>
         ${probe && !choices.some(item => item.entity_id === probe) ? `<option value="${this._escape(probe)}" ${selected(probe)}>${this._escape(probe)} · Unavailable</option>` : ""}
-        ${choices.map(entity => `<option value="${this._escape(entity.entity_id)}" ${selected(entity.entity_id)}>${this._escape(entity.name)}</option>`).join("")}
+        ${choices.map(entity => `<option value="${this._escape(entity.entity_id)}" ${selected(entity.entity_id)}>${this._escape(entity.name)} · ${this._escape(entity.entity_id)}${entity.diagnostic ? " · Device's internal temperature" : ""}</option>`).join("")}
       </select></label></div>
       ${error ? `<p id="room-probe-error" role="alert">${this._escape(error)}</p>` : ""}
       <button type="button" class="primary" data-action="save-room-probe" data-room-key="${this._escape(room)}"
         ${this._saving || current === (probe || "") ? "disabled" : ""}>Save probe</button>`;
   }
 
+  // Optional. Kept with the room's settings.
+  _renderRoomHumidity(room) {
+    const saved = this._data.configuration?.rooms?.[room]?.humidity_entity_id || "";
+    const choices = (this._data.entities || []).filter(entity => entity.area_id === room &&
+      entity.domain === "sensor" && entity.device_class === "humidity" &&
+      entity.state_class === "measurement" && entity.unit === "%");
+    const current = this._humidityDraft?.room === room ? this._humidityDraft.source : saved;
+    const error = this._humidityError?.room === room ? this._humidityError.message : "";
+    const selected = choice => choice === current ? "selected" : "";
+    return `<div class="workspace-panel" data-room-humidity-panel="${this._escape(room)}"><h3>Humidity</h3>
+      <p>Optional. Choose this room's humidity sensor where moisture comes and goes with heat or air: a bathroom, where a shower warms the room as well as wetting the air, or a room whose door to a warmer, damper room is sometimes closed, which the humidity shows. Leave it empty where neither happens.</p>
+      ${choices.length || saved ? `<div class="field"><label>Room humidity sensor
+        <select data-room-humidity data-room-key="${this._escape(room)}" ${error ? 'aria-invalid="true" aria-describedby="room-humidity-error"' : ""}>
+          <option value="">No humidity sensor</option>
+          ${saved && !choices.some(item => item.entity_id === saved) ? `<option value="${this._escape(saved)}" ${selected(saved)}>${this._escape(saved)} · Unavailable</option>` : ""}
+          ${choices.map(entity => `<option value="${this._escape(entity.entity_id)}" ${selected(entity.entity_id)}>${this._escape(entity.name)} · ${this._escape(entity.entity_id)}</option>`).join("")}
+        </select></label></div>
+        ${error ? `<p id="room-humidity-error" role="alert">${this._escape(error)}</p>` : ""}
+        <button type="button" class="primary" data-action="save-room-humidity" data-room-key="${this._escape(room)}"
+          ${this._saving || current === saved ? "disabled" : ""}>Save humidity sensor</button>`
+        : "<p>Home Assistant has no humidity sensor in this room.</p>"}</div>`;
+  }
+
+  async _saveRoomHumidity(room) {
+    const draft = this._humidityDraft;
+    if (this._saving || draft?.room !== room) return;
+    this._saving = true;
+    this._pollRevision = (this._pollRevision || 0) + 1;
+    this._humidityError = null;
+    this._render();
+    try {
+      const data = await this._request({action: "save_room_humidity", config_entry: this._entryId,
+        expected_revision: draft.revision, room_key: room, humidity_entity_id: draft.source});
+      this._humidityDraft = null;
+      this._mergePanel(data);
+      this._acceptRefresh(data);
+    } catch (error) {
+      this._humidityError = {room, message: error.field_errors?.humidity_entity_id?.[0] || this._errorMessage(error)};
+    } finally {
+      this._saving = false;
+      this._render();
+      this.shadowRoot.querySelector("[data-room-humidity]")?.focus();
+    }
+  }
+
+  _localInput(value) {
+    const at = value ? new Date(value) : null;
+    if (!at || Number.isNaN(at.getTime())) return "";
+    const pad = number => String(number).padStart(2, "0");
+    return `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())}T${pad(at.getHours())}:${pad(at.getMinutes())}`;
+  }
+
+  // Which thermometer served the room from when. The app keeps this so that a
+  // moved or replaced sensor does not rewrite the room's earlier readings.
+  _renderRoomThermometers(room) {
+    const record = this._data.room_thermometers?.[room];
+    if (!record?.entries?.length) return "";
+    const error = this._thermometerError?.room === room ? this._thermometerError.message : "";
+    const busy = this._saving ? "disabled" : "";
+    return `<div class="thermometer-history" data-room-thermometers="${this._escape(room)}">
+      ${record.moved_to ? `<p role="status" data-thermometer-moved>Home Assistant now has this room's thermometer in ${this._escape(record.moved_to)}. If the sensor was moved, choose this room's new thermometer. SHS keeps using this one until you do.</p>` : ""}
+      <h4>Thermometers in this room over time</h4>
+      <p>When a sensor is moved or replaced, change the room's probe as soon as you can, then set here the time it was put in this room. Readings before that time stay with the earlier thermometer. Remove an entry that was entered by mistake; the one before it then counts for that time.</p>
+      <ul>${record.entries.map((entry, index) => `<li>
+        <strong>${this._escape(entry.name)}${entry.present ? " (now)" : ""}</strong>
+        <label>In this room since
+          <input type="datetime-local" data-thermometer-since="${index}" value="${this._escape(this._localInput(entry.from))}"></label>
+        ${!entry.from ? "<span>From the beginning.</span>" : ""}
+        <button type="button" class="text" data-action="redate-room-thermometer" data-room-key="${this._escape(room)}" data-index="${index}" ${busy}>Save date</button>
+        ${entry.present ? "" : `<button type="button" class="text" data-action="remove-room-thermometer" data-room-key="${this._escape(room)}" data-index="${index}" ${busy}>Remove</button>`}
+      </li>`).join("")}</ul>
+      ${error ? `<p id="room-thermometer-error" role="alert">${this._escape(error)}</p>` : ""}
+    </div>`;
+  }
+
+  // What one of the room's thermometers is doing for the room's temperature.
+  _groupSourceText(source, own) {
+    const degrees = value => `${Number(value).toFixed(1)} °C`;
+    const facts = [];
+    if (!own && source.offset_c !== null && source.offset_c !== undefined) {
+      const offset = Number(source.offset_c);
+      facts.push(Math.abs(offset) < 0.05 ? "Reads the same as the probe." : `Reads ${degrees(Math.abs(offset))} ${offset > 0 ? "higher" : "lower"} than the probe, which is allowed for.`);
+    }
+    if (source.step_c !== null && source.step_c !== undefined) facts.push(`Reports in steps of about ${degrees(source.step_c)}.`);
+    const states = own ? {
+      stuck: "The probe has stopped changing. Its readings are left out until it reports a new temperature.",
+      absent: "The probe is not reporting.",
+      left_out: "Left out just now: it reads differently from the room's other thermometers.",
+    } : {
+      measuring: "Measures the room together with the probe.",
+      ready: "Checks the probe, and takes over if the probe stops.",
+      standing_in: "Standing in for the probe, which is not giving a usable reading.",
+      watching: `Only checks whether the probe has stopped.${source.spread_c !== null && source.spread_c !== undefined ? ` It strays ${degrees(source.spread_c)} from the probe, too far to stand in for it.` : ""}`,
+      learning: "Needs a day of readings beside the probe before it is used.",
+      stuck: "Has stopped changing. Its readings are left out until it reports a new temperature.",
+      left_out: "Left out just now: it reads differently from the room's other thermometers.",
+      absent: "Not reporting.",
+    };
+    // The probe is only mentioned when something is wrong with it.
+    if (own) return states[source.state] ?? "";
+    const state = states[source.state] ?? "Waiting for its next readings.";
+    return [state, ...(source.state === "watching" ? facts.slice(1) : facts)].join(" ");
+  }
+
+  // The room's further thermometers: checked against the probe, and standing in for it.
+  _renderRoomGroup(room, probe) {
+    if (!probe) return "";
+    const record = this._data.room_thermometers?.[room];
+    const members = record?.more || [];
+    const taken = new Set([probe, ...members.map(member => member.entity_id)]);
+    // Not a device's own internal temperature, and not a second reading from the
+    // probe's own device: neither is another thermometer for the room.
+    const probeDevice = (this._data.entities || []).find(entity => entity.entity_id === probe)?.device_id;
+    const choices = (this._data.entities || []).filter(entity => entity.area_id === room &&
+      entity.domain === "sensor" && entity.device_class === "temperature" &&
+      entity.state_class === "measurement" && entity.unit === "°C" && !taken.has(entity.entity_id) &&
+      !entity.diagnostic && !(probeDevice && entity.device_id === probeDevice));
+    const draft = this._groupDraft?.room === room && choices.some(entity => entity.entity_id === this._groupDraft.source)
+      ? this._groupDraft.source : "";
+    const error = this._groupError?.room === room ? this._groupError.message : "";
+    const busy = this._saving ? "disabled" : "";
+    const reading = record?.reading;
+    const trouble = reading?.reason === "disagree" ? "The room's thermometers disagree and nothing says which is right, so no temperature is recorded for the room until they agree again."
+      : reading?.reason === "no_source" ? "None of the room's thermometers is giving a usable reading, so no temperature is recorded for the room." : "";
+    const own = members.length && record?.own?.state ? this._groupSourceText(record.own, true) : "";
+    return `<div class="thermometer-group" data-room-group="${this._escape(room)}">
+      <h4 tabindex="-1">More thermometers in this room</h4>
+      <p>Add any other temperature sensor that is in this room, such as the one in a smoke alarm. SHS checks the room's thermometers against each other: one that stops reporting is noticed and another takes over, and a reading that only one of them shows is left out. The room's temperature stays on the probe's scale. A sensor counts from when you add it. Set an earlier time only if it has been in this room since then.</p>
+      ${trouble ? `<p role="status" data-group-trouble>${this._escape(trouble)}</p>` : ""}
+      ${own ? `<p data-group-own>${this._escape(own)}</p>` : ""}
+      ${members.length ? `<ul>${members.map((member, index) => `<li>
+        <strong>${this._escape(member.name)}</strong> <span data-group-entity>${this._escape(member.entity_id)}</span>
+        <span data-group-state>${this._escape(this._groupSourceText(member, false))}</span>
+        <label>In this room since
+          <input type="datetime-local" data-group-since="${index}" value="${this._escape(this._localInput(member.from))}"></label>
+        <button type="button" class="text" data-action="redate-room-group-thermometer" data-room-key="${this._escape(room)}" data-index="${index}" ${busy}>Save date</button>
+        <button type="button" class="text" data-action="remove-room-group-thermometer" data-room-key="${this._escape(room)}" data-index="${index}" ${busy}>Remove</button>
+      </li>`).join("")}</ul>` : ""}
+      ${choices.length ? `<div class="field"><label>Add a thermometer
+        <select data-group-thermometer data-room-key="${this._escape(room)}" ${error ? 'aria-invalid="true" aria-describedby="room-group-error"' : ""}>
+          <option value="">Choose a sensor</option>
+          ${choices.map(entity => `<option value="${this._escape(entity.entity_id)}" ${entity.entity_id === draft ? "selected" : ""}>${this._escape(entity.name)} · ${this._escape(entity.entity_id)}</option>`).join("")}
+        </select></label></div>
+        <button type="button" class="primary" data-action="add-room-group-thermometer" data-room-key="${this._escape(room)}" ${busy}>Add thermometer</button>`
+        : `<p>${members.length ? "Every other room thermometer Home Assistant has in this room is already listed." : "Home Assistant has no other thermometer in this room. A sensor on the same device as the probe, or a device's own internal temperature, does not count."}</p>`}
+      ${error ? `<p id="room-group-error" role="alert">${this._escape(error)}</p>` : ""}
+    </div>`;
+  }
+
+  async _changeRoomGroup(action, room, index) {
+    if (this._saving) return;
+    const panel = this.shadowRoot.querySelector(`[data-room-group="${CSS.escape(room)}"]`);
+    const request = {action, config_entry: this._entryId, room_key: room};
+    if (action === "add_room_group_thermometer") {
+      request.entity_id = panel?.querySelector("[data-group-thermometer]")?.value || "";
+      if (!request.entity_id) {
+        this._groupError = {room, message: "Choose a sensor to add."};
+        this._render();
+        return;
+      }
+    } else {
+      request.index = index;
+      if (action === "redate_room_group_thermometer") {
+        const input = panel?.querySelector(`[data-group-since="${index}"]`);
+        const entered = input?.value ? new Date(input.value) : null;
+        if (!entered || Number.isNaN(entered.getTime())) {
+          this._groupError = {room, message: "Give the time the thermometer was put in this room."};
+          this._render();
+          return;
+        }
+        request.since = entered.toISOString();
+      }
+    }
+    this._saving = true;
+    this._pollRevision = (this._pollRevision || 0) + 1;
+    this._groupError = null;
+    this._render();
+    try {
+      const data = await this._request(request);
+      this._groupDraft = null;
+      this._mergePanel(data);
+      this._acceptRefresh(data);
+    } catch (error) {
+      this._groupError = {room, message: error.field_errors?.room_group_thermometer?.[0] || this._errorMessage(error)};
+    } finally {
+      this._saving = false;
+      this._render();
+    }
+  }
+
+  async _changeRoomThermometer(action, room, index) {
+    if (this._saving) return;
+    const input = this.shadowRoot.querySelector(`[data-room-thermometers="${CSS.escape(room)}"] [data-thermometer-since="${index}"]`);
+    const entered = input?.value ? new Date(input.value) : null;
+    if (action === "redate_room_thermometer" && entered && Number.isNaN(entered.getTime())) return;
+    this._saving = true;
+    this._pollRevision = (this._pollRevision || 0) + 1;
+    this._thermometerError = null;
+    this._render();
+    try {
+      const data = await this._request({action, config_entry: this._entryId, room_key: room, index,
+        ...(action === "redate_room_thermometer" ? {since: entered ? entered.toISOString() : null} : {})});
+      this._mergePanel(data);
+      this._acceptRefresh(data);
+    } catch (error) {
+      this._thermometerError = {room, message: error.field_errors?.room_thermometer?.[0] || this._errorMessage(error)};
+    } finally {
+      this._saving = false;
+      this._render();
+    }
+  }
+
   async _saveRoomProbe(room) {
     const draft = this._standaloneProbeDraft;
     if (this._saving || draft?.room !== room) return;
     this._saving = true;
+    this._pollRevision = (this._pollRevision || 0) + 1;
     this._standaloneProbeError = null;
     this._render();
     try {
       const data = await this._request({action: "save_room_probe", config_entry: this._entryId,
         expected_revision: draft.revision, room_key: room, temperature_entity_id: draft.source});
       this._standaloneProbeDraft = null;
+      this._mergePanel(data);
       this._acceptRefresh(data);
     } catch (error) {
       this._standaloneProbeError = {room, message: error.field_errors?.temperature_entity_id?.[0] || this._errorMessage(error)};
@@ -1745,47 +2038,76 @@ class ShsEnergyConfigPanel extends HTMLElement {
   }
 
   _availableDoorwayRooms(room) {
-    const connected = new Set((this._doorways || []).filter(connection => connection.rooms.includes(room)).flatMap(connection => connection.rooms));
+    const connected = new Set(this._roomConnections().filter((connection, index) =>
+      index !== this._doorwayForm?.index && connection.rooms.includes(room)).flatMap(connection => connection.rooms));
     return Object.keys(this._data.rooms || {}).filter(key => key !== room && !connected.has(key));
+  }
+
+  _roomConnections() {
+    return this._doorwayDraft?.connections ?? this._data.configuration.room_connections?.connections ?? [];
+  }
+
+  _editRoomConnections(edges) {
+    this._doorwayDraft = {revision: this._doorwayDraft?.revision ?? this._data.revision, connections: edges};
+    this._doorwaySaveRequest = null;
+    this._doorwayError = "";
+  }
+
+  async _saveRoomConnections() {
+    if (this._saving || !this._doorwayDraft) return;
+    this._doorwaySaveRequest ||= {action: "save_room_connections", config_entry: this._entryId,
+      expected_revision: this._doorwayDraft.revision, request_id: newRequestId(),
+      connections: this._clone(this._doorwayDraft.connections)};
+    this._saving = true;
+    this._doorwayError = "";
+    this._pollRevision = (this._pollRevision || 0) + 1;
+    this._render();
+    try {
+      const data = await this._request(this._doorwaySaveRequest);
+      this._mergePanel(data);
+      this._doorwayDraft = this._doorwayForm = this._doorwaySaveRequest = null;
+    } catch (error) {
+      this._doorwayError = error.field_errors?.connections?.join(" ") || this._errorMessage(error);
+    } finally {
+      this._saving = false;
+      this._render();
+      this.shadowRoot.querySelector("[data-connections-editor]")?.focus();
+    }
   }
 
   _renderRoomConnections(room, rooms) {
     const names = this._data.rooms;
-    const saved = this._data.room_connections;
-    if (saved) {
-      const profile = new URL(saved.url);
-      profile.searchParams.set("room", room);
-      const connections = (saved.connections ?? []).filter(edge => edge.rooms.includes(room));
-      const website = saved.environment === "test" ? "test website" : "website";
+    if (!this._data.configuration.room_connections) {
       return `<div class="workspace-panel room-connections"><h3>Room connections</h3>
-        ${connections.length ? `<ul class="doorway-list">${connections.map(({rooms: pair}) => {
-          const other = pair.find(key => key !== room);
-          return `<li><div><strong>${this._escape(names[other] ?? other)}</strong></div></li>`;
-        }).join("")}</ul>` : `<p class="muted">${saved.connections ? "No saved doorways." : "Waiting for saved doorways."}</p>`}
-        <a href="${this._escape(profile.href)}" target="_blank" rel="noopener noreferrer">Edit room connections on ${website}</a></div>`;
+        <p role="status">Recovering your saved room connections. SHS retries automatically.</p></div>`;
     }
     const available = this._availableDoorwayRooms(room);
     const form = this._doorwayForm?.room === room ? this._doorwayForm : null;
-    const connections = (this._doorways || []).map(({rooms: pair}, index) => {
-      if (!pair.includes(room)) return "";
+    const connections = this._roomConnections().map(({rooms: pair}, index) => {
+      const orphaned = pair.every(key => !names[key]);
+      if (!pair.includes(room) && !orphaned) return "";
       const other = pair.find(key => key !== room);
-      if (!names[other]) return "";
-      return `<li><div><strong>${this._escape(names[other])}</strong></div>
-        <button type="button" class="text" data-action="remove-doorway" data-index="${index}" aria-label="Remove doorway to ${this._escape(names[other])}">Remove</button></li>`;
+      const label = orphaned ? pair.join(" ↔ ") : names[other] ?? other;
+      return `<li><div><strong>${this._escape(label)}</strong>${names[other] ? "" : '<span class="muted">Room no longer in Home Assistant</span>'}</div>
+        <div class="doorway-actions">${orphaned ? "" : `<button type="button" class="text" data-action="edit-doorway" data-room-key="${this._escape(room)}" data-index="${index}" aria-label="Edit doorway to ${this._escape(label)}" ${this._saving ? "disabled" : ""}>Edit</button>`}
+        <button type="button" class="text" data-action="remove-doorway" data-index="${index}" aria-label="Remove doorway to ${this._escape(label)}" ${this._saving ? "disabled" : ""}>Remove</button></div></li>`;
     }).filter(Boolean);
-    return `<details class="workspace-panel room-connections" data-open-key="room-connections" ${this._expanded.has("room-connections") ? "open" : ""}>
+    return `<details class="workspace-panel room-connections" data-connections-editor tabindex="-1" ${this._doorwayError ? 'aria-invalid="true" aria-describedby="room-connections-error"' : ""} data-open-key="room-connections" ${this._expanded.has("room-connections") ? "open" : ""}>
       <summary>Room connections</summary>
       <div class="section-head doorway-heading"><div><h3>Doorways</h3><p class="muted">Add doorways that let heat move between rooms.</p></div>
-        ${form ? "" : `<button type="button" class="secondary" data-action="open-doorway-form" data-room-key="${this._escape(room)}" ${available.length ? "" : "disabled"}>Add doorway</button>`}</div>
+        ${form ? "" : `<button type="button" class="secondary" data-action="open-doorway-form" data-room-key="${this._escape(room)}" ${available.length && !this._saving ? "" : "disabled"}>Add doorway</button>`}</div>
       ${connections.length ? `<ul class="doorway-list">${connections.join("")}</ul>` : '<p class="muted">No doorways added.</p>'}
       ${form ? `<div class="doorway-form"><div class="field-grid">
-        <label class="field">Connected room<select data-doorway-field="connectedRoom" data-field-key="doorway-room">
+        <label class="field">Connected room<select data-doorway-field="connectedRoom" data-field-key="doorway-room" ${this._saving ? "disabled" : ""}>
           <option value="">Choose a room</option>${rooms.filter(([key]) => available.includes(key)).map(([key, name]) =>
             `<option value="${this._escape(key)}" ${key === form.connectedRoom ? "selected" : ""}>${this._escape(name)}</option>`).join("")}
         </select></label></div>
-        <div class="doorway-actions"><button type="button" class="primary" data-action="add-doorway" ${available.includes(form.connectedRoom) ? "" : "disabled"}>Add connection</button>
+        <div class="doorway-actions"><button type="button" class="primary" data-action="add-doorway" ${available.includes(form.connectedRoom) && !this._saving ? "" : "disabled"}>${form.index == null ? "Add connection" : "Update connection"}</button>
         <button type="button" class="secondary" data-action="cancel-doorway">Cancel</button></div></div>` : ""}
-      <p class="muted">Preview only. Connections reset when you reload the app.</p>
+      ${this._doorwayError ? `<p id="room-connections-error" role="alert">${this._escape(this._doorwayError)}</p>` : ""}
+      <div class="doorway-actions"><span role="status">${this._doorwayDraft ? "Unsaved changes" : "Saved in the SHS app"}</span>
+        <button type="button" class="primary" data-action="save-room-connections" ${this._doorwayDraft && !this._saving ? "" : "disabled"}>${this._saving ? "Saving…" : "Save connections"}</button>
+        <button type="button" class="secondary" data-action="discard-room-connections" ${this._doorwayDraft && !this._saving ? "" : "disabled"}>${this._doorwayError ? "Reload saved connections" : "Discard"}</button></div>
     </details>`;
   }
 
@@ -2181,6 +2503,8 @@ class ShsEnergyConfigPanel extends HTMLElement {
       button:disabled { cursor:default; opacity:.48; }
       .shell { min-height:0; margin-bottom:24px; border:1px solid var(--divider-color); border-radius:14px; overflow:clip; }
       button:focus-visible, summary:focus-visible, a:focus-visible { outline:3px solid var(--primary-color); outline-offset:3px; }
+      [data-connections-editor]:focus { outline:3px solid var(--primary-color); outline-offset:3px; }
+      [data-connections-editor][aria-invalid="true"] { border-color:var(--error-color); }
       .switch input:focus-visible + span { outline:3px solid var(--primary-color); outline-offset:3px; }
       .switch input:disabled + span { opacity:.45; }
       .schedule-device { padding:16px 20px; margin-bottom:12px; }

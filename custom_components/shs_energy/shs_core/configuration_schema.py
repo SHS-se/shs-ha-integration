@@ -367,7 +367,9 @@ def save_device(existing, key, submitted, device, read_entity, *, entity_names, 
     if room:
         mapping[ROOM_AREA_FIELD] = room
         source = mapping.pop("temperature_entity_id")
-        result.setdefault("rooms", {})[room] = {"temperature_entity_id": source}
+        # The room's other settings, such as its humidity sensor, are kept.
+        rooms = result.setdefault("rooms", {})
+        rooms[room] = {**rooms.get(room, {}), "temperature_entity_id": source}
     else:
         mapping.pop(ROOM_AREA_FIELD, None)
     stored[key] = mapping

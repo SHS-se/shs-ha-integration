@@ -11,9 +11,9 @@ from time import perf_counter
 from uuid import uuid4
 
 from .command_journal import Command
-from .native_commands import finite, native_command
+from .native_commands import finite, native_command, native_thermostat_facts, heating_setpoint
 from .native_numbers import floor_native
-from .grid_capacity import GridCapacityConfigurationError
+from .grid_capacity import EV_WATTS_PER_AMP, GridCapacityConfigurationError
 from .device_ownership import DeviceOwnership
 from .api_contract import INTEGRATION_VERSION
 from .operating_modes import device_mode, EXECUTING_MODES
@@ -25,6 +25,8 @@ from .hot_water import is_hot_water, heating_permission, hot_water_setup_errors,
 from .device_controls import device_planning_path, pool_control_errors, pool_control_mapping, planning_path
 from .device_controls import pool_requested_w, pool_permission
 from .heating_overrides import heating_binding, relay_heat, room_temperature
+from .ev_charge_override import (URGENT_SLACK_H, capacity_kwh, charge_need_kwh, efficiency,
+                                 override_current, override_slack_h)
 
 _LOGGER = logging.getLogger(__name__)
 DEVICES = ("battery", "ev", "pool")
@@ -32,6 +34,22 @@ CONFIRM_SECONDS = 15
 # A battery-powered Zigbee thermostat can take this long to act on a lower
 # setting. Until then a pause is not lowered a further step.
 PAUSE_RESPONSE_SECONDS = 60
+# A car cannot be unplugged while charging (user requirement, 20 November 2026).
+OUTSIDE_STOP_PAUSE_SECONDS = 60
+# Tessie showed a new current 116 s after the write (20 November 2026). Within a
+# minute the same setting is not sent again; the car may also have dropped a
+# setting sent before it started, which this corrects after a minute.
+EV_RESEND_SECONDS = 60
+# A charging switch that turns off this long after SHS switched it on was on
+# in between: Tessie reports it only when it changes, never re-reports it.
+OUTSIDE_STOP_SETTLE_SECONDS = 30
+# A car that drew power during an override and has drawn none for a minute,
+# with SHS's charger switch still on, was stopped in the car (20 November 2026).
+CAR_DRAWING_W = 1000
+CAR_IDLE_W = 100
+CAR_STOP_SECONDS = 60
+# A Tesla often stops one percentage point short of its charge limit.
+CAR_STOP_SHORT = 0.01
 # Restarts and reconnects hide an entity for about a minute; longer needs attention.
 OBSERVATION_GRACE_SECONDS = 5 * 60
 
@@ -88,6 +106,14 @@ class ControlCommandError(ValueError):
     """An attempted command did not receive its required physical confirmation."""
 
 
+def rounded_limit(target, attributes):
+    """The car's charge limit setting that covers the override target."""
+    step = finite(attributes.get("step", 1)) or 1
+    low, high = finite(attributes.get("min", 0)), finite(attributes.get("max", 100))
+    value = min(high, max(low, -(-target // step) * step))
+    return int(value) if float(value).is_integer() else value
+
+
 def correction_details(error):
     if isinstance(error, (HotWaterConfigurationError, GridCapacityConfigurationError)):
         return {"fix": error.fix, "next_step": error.next_step}
@@ -137,6 +163,8 @@ class DeviceOperations:
     execution_plan() supplies an already admitted device request; check_authority()
     validates its host/session before each physical effect.
     """
+    # The HA gateway's manual EV charge override store (ev_charge_override.py).
+    ev_override = None
 
     def make_command(self, identity, phase, action):
         return Command(identity, 'controller', self.device, phase, action)
@@ -192,6 +220,8 @@ class DeviceOperations:
         if self.device == 'ev':
             record = self.ownership.records.get('ev')
             options = record['options'] if self.restoring and record else self.options()
+            if entity == options.get('ev_target_soc_entity'):
+                return False  # The car's charge limit draws nothing.
             switch = options.get('ev_charge_switch_entity')
             if entity != switch and self.actuator_state(switch).state == 'off':
                 return False
@@ -199,17 +229,40 @@ class DeviceOperations:
                 return False
         return self.device != 'battery'
 
-    async def command(self, entity, value):
+    def check_room_heat_activation(self, entity, target):
+        facts = native_thermostat_facts(entity, self.actuator_state(entity))
+        if not facts or not facts.get('can_activate_heat') or self.inputs.temperature_unit() != '°C':
+            raise ControlObservationError('Room thermostat cannot confirm its Celsius settings and Heat/Off modes',
+                entity, 'Check the thermostat temperature, saved target, native step and supported modes.')
+        setting = rounded_setpoint(target, facts['minimum_c'], facts['step_c'])
+        if not facts['minimum_c'] <= setting <= facts['maximum_c']:
+            raise ValueError(f'{entity}: scheduled target outside hardware bounds')
+
+    async def command(self, entity, value, *, room_activation_target=None, restore_off_target=False):
         if self.battery_writer_fence is not None and not self.verifying:
             self.battery_writer_fence.check_device_command(entity)
         self.check_authority()
         domain = entity.split(".")[0]
         state = ((self.shadow.get(entity) if self.verifying else None) or self.observed_state(entity)) if getattr(self, "device", None) == "battery" and domain == "number" else self.actuator_state(entity)
-        native = native_command(entity, value, state,
+        if room_activation_target is not None:
+            self.check_room_heat_activation(entity, room_activation_target)
+        native = native_command(entity, value, state, restore_off_target=restore_off_target,
                                 temperature_unit=self.inputs.temperature_unit() if domain == "climate" else None)
         value, equal = native.value, native.equal
         if equal and not self.verifying and self.native_executor.requires_command(entity, value):
             equal = False
+        in_flight = getattr(self.native_executor, 'command_in_flight', None)
+        if not equal and not self.verifying and in_flight is not None and in_flight(entity, value):
+            # The control still reports its value from before this write
+            # (Tessie lags about 40 s). Re-sending it is not a correction.
+            equal = True
+        if (not equal and not self.verifying and getattr(self, "device", None) == "ev"
+                and domain == "number" and self.recently_sent(entity, value)):
+            # Tessie echoes a sent setting at once and then polls the car's
+            # older value for up to a minute. Within that minute the same
+            # setting is not sent again (20 November 2026: rewritten every
+            # ten seconds because the echo had settled the change).
+            equal = True
         _, service, service_data = native.action.service_call()
         data = {key: item for key, item in service_data.items() if key != "entity_id"}
         now = datetime.now(timezone.utc)
@@ -221,11 +274,12 @@ class DeviceOperations:
                 "trigger": "if a baseline handover is requested" if self.restoring else "current binding slot",
                 "would_call": not equal})
             attributes = dict(state.attributes)
-            if domain == "climate":
+            if service == 'set_temperature':
                 attributes["temperature"] = value
-            self.shadow[entity] = SimpleNamespace(state=state.state if domain == "climate" else str(value), attributes=attributes)
+            next_state = state.state if service == 'set_temperature' else str(value)
+            self.shadow[entity] = SimpleNamespace(state=next_state, attributes=attributes)
             record = self.ownership.records.get(self.device)
-            if record is not None and not self.restoring:
+            if record is not None and not self.restoring and service != 'set_hvac_mode':
                 record.setdefault("last_commands", {})[entity] = value
             return
         command.update(called=False, transport="not_sent", settings_confirmation="not_checked")
@@ -237,19 +291,23 @@ class DeviceOperations:
             if not equal:
                 if self.battery_writer_fence is not None:
                     self.battery_writer_fence.check_device_command(entity)
-                if self.requires_grid_capacity(entity, value) and not self.before_external_command(self.device, entity=entity, value=value):
+                if not restore_off_target and self.requires_grid_capacity(entity, value) and not self.before_external_command(self.device, entity=entity, value=value):
                     if self.scheduler is not None:
                         self.scheduler.device_deadline(self.device,"battery_headroom",datetime.now(timezone.utc)+timedelta(seconds=5))
                     raise ControlDeadlineError("Waiting for battery charging to release grid capacity")
                 def authorize():
                     self.check_authority()
-                    if self.requires_grid_capacity(entity, value) and not self.before_external_command(self.device, entity=entity, value=value):
+                    if room_activation_target is not None:
+                        self.check_room_heat_activation(entity, room_activation_target)
+                    if not restore_off_target and self.requires_grid_capacity(entity, value) and not self.before_external_command(self.device, entity=entity, value=value):
                         raise ControlDeadlineError('Waiting for battery charging to release grid capacity')
                     if self.battery_writer_fence is not None:
                         self.battery_writer_fence.check_device_command(entity)
 
                 def sent():
                     self.command_times[entity] = datetime.now(timezone.utc)
+                    if getattr(self, "device", None) == "ev":
+                        self.__dict__.setdefault("ev_sends", {})[entity] = (value, self.command_times[entity])
                     command.update(called=True, transport="ambiguous")
 
                 command["command_id"] = self.command_identity()
@@ -257,6 +315,8 @@ class DeviceOperations:
                 await self.native_executor.execute(request, authorize=authorize,
                     timeout=CONFIRM_SECONDS, on_sent=sent)
                 command["transport"] = "accepted"
+                # Reports up to now may be the integration echoing this request.
+                self.__dict__.setdefault("returned_at", {})[entity] = datetime.now(timezone.utc)
             if record is not None and not self.restoring and service != 'set_hvac_mode':
                 record.setdefault("last_commands", {})[entity] = value
                 await self.save()
@@ -267,6 +327,59 @@ class DeviceOperations:
             raise
         finally:
             command["completed_at"] = datetime.now(timezone.utc).isoformat()
+
+    def ev_raise_held(self, entity, admitted, power_entity=None):
+        """Raise the car's current only once the last one is confirmed; reductions apply at once.
+
+        Confirmed means the car's meter, read after the send, shows it drawing
+        the sent current within one ampere. Tessie's readback cannot confirm:
+        it echoes a sent value at once and reports the car's older value for
+        up to two minutes. Without confirmation the raise waits a minute (a car
+        can stay below its setting). 20 November 2026: as the car ramped up,
+        SHS sent 7, 11, 12 and 11 A within 14 seconds.
+        """
+        sent = self.__dict__.get("ev_sends", {}).get(entity)
+        if (self.verifying or sent is None or admitted <= finite(sent[0])
+                or datetime.now(timezone.utc) - sent[1] >= timedelta(seconds=EV_RESEND_SECONDS)
+                or self.ev_current_confirmed(power_entity, finite(sent[0]), sent[1])):
+            return admitted
+        return finite(sent[0])
+
+    def ev_current_confirmed(self, power_entity, current, sent_at):
+        reading = self.state(power_entity) if power_entity else None
+        if reading is None or reading.state in ("unknown", "unavailable"):
+            return False
+        reported = getattr(reading, "last_reported", None) or getattr(reading, "last_updated", None)
+        if reported is None or reported <= sent_at:
+            return False
+        try:
+            watts = finite(reading.state) * (1000 if reading.attributes.get("unit_of_measurement") == "kW" else 1)
+        except (TypeError, ValueError):
+            return False
+        return abs(watts - current * EV_WATTS_PER_AMP) <= EV_WATTS_PER_AMP
+
+    def recently_sent(self, entity, value):
+        """The same car setting was sent within the equipment response window."""
+        sent = self.__dict__.get("ev_sends", {}).get(entity)
+        if sent is None or datetime.now(timezone.utc) - sent[1] >= timedelta(seconds=EV_RESEND_SECONDS):
+            return False
+        try:
+            return abs(float(sent[0]) - float(value)) < 1e-6
+        except (TypeError, ValueError):
+            return sent[0] == value
+
+    def reported_since_return(self, entity, state):
+        """The control reported after SHS's last call to it returned, not only echoed it."""
+        returned = self.__dict__.get("returned_at", {}).get(entity)
+        reported = getattr(state, "last_reported", None) or getattr(state, "last_updated", None)
+        return returned is None or reported is None or reported > returned
+
+    def switched_off_after_landing(self, switch, reading):
+        """The switch changed to off well after SHS's switch-on returned, so it was on in between."""
+        returned = self.__dict__.get("returned_at", {}).get(switch)
+        changed = getattr(reading, "last_changed", None) or getattr(reading, "last_updated", None)
+        return (returned is not None and changed is not None
+                and changed - returned >= timedelta(seconds=OUTSIDE_STOP_SETTLE_SECONDS))
 
     def matches(self, entity, value):
         state = (self.shadow.get(entity) if self.verifying else None) or self.observed_state(entity)
@@ -311,14 +424,20 @@ class DeviceOperations:
     async def capture(self, device, options, entities):
         if device in self.ownership.records:
             return self.ownership.records[device]
-        originals = {entity: (self.state(entity).attributes["temperature"] if entity.startswith("climate.")
-                              else self.state(entity).state) for entity in entities if entity}
+        states = {entity: self.actuator_state(entity) for entity in entities if entity}
+        originals = {entity: state.attributes["temperature"] if entity.startswith("climate.") else state.state
+                     for entity, state in states.items()}
+        mapping = options.get('device_control_mappings', {}).get(device.removeprefix('device:'), {})
+        modes = {entity: state.state for entity, state in states.items()
+                 if device.startswith('device:') and mapping.get('control_type') == 'setpoint' and entity.startswith('climate.')}
         if self.verifying:
             # Verification owns only a hypothetical record, never a disk write.
             record = {"options": deepcopy(options), "originals": originals}
+            if modes:
+                record['original_hvac_modes'] = modes
             self.ownership.records[device] = record
             return record
-        return await self.ownership.capture(device, options, originals)
+        return await self.ownership.capture(device, options, originals, original_hvac_modes=modes)
 
     async def restore(self, device):
         self.device = device
@@ -348,11 +467,24 @@ class DeviceOperations:
                     record["externally_changed"] = sorted(changed)
                     await self.save()
                 for entity, value in original.items():
-                    if record.get('heating_suspended') == entity and self.actuator_state(entity).state == 'off':
+                    mode = record.get('original_hvac_modes', {}).get(entity)
+                    if mode and self.actuator_state(entity).state not in ('heat', 'off'):
+                        continue  # A different HVAC mode belongs to the outside writer.
+                    if mode == 'off':
+                        # An earlier Heat write may still be outstanding even when the equipment reads Off.
+                        await self.command(entity, 'off')
+                        await self.confirm(lambda: self.matches(entity, 'off'), 'Thermostat has not returned to Off')
+                    elif record.get('heating_suspended') == entity and self.actuator_state(entity).state == 'off':
                         await self.command(entity, 'heat')
                         await self.confirm(lambda: self.matches(entity, 'heat'), 'Thermostat has not returned to heating mode')
-                    if entity not in record.get("externally_changed", []):
-                        await self.command(entity, value)
+                    if entity not in changed:
+                        if mode and self.matches(entity, 'off'):
+                            # An earlier target may still be in flight even if the saved value is visible.
+                            await self.command(entity, value, restore_off_target=True)
+                            await self.confirm(lambda: self.matches(entity, 'off') and self.matches(entity, value),
+                                               'Thermostat has not confirmed its saved Off target')
+                        else:
+                            await self.command(entity, value)
             elif device == "battery":
                 # One-time handover of a persisted pre-native ownership record.
                 # This is not a battery policy or a physical-response gate.
@@ -390,7 +522,7 @@ class DeviceOperations:
         finally:
             self.restoring = False
 
-    def ev_mapping(self, options):
+    def ev_candidates(self, options):
         plan = self.execution_plan() or {}
         keys = set((self.active_slot or {}).get("device_loads_w", {}))
         models = plan.get("device_models", [])
@@ -398,7 +530,15 @@ class DeviceOperations:
         routed = {m["key"] for m in models
                   if planning_path(m.get("control_type"), m.get("category")) == "ev"}
         mappings = options.get("device_control_mappings", {})
-        candidates = [mappings[key] for key in routed & keys if key in mappings]
+        return [mappings[key] for key in sorted(routed & keys) if key in mappings]
+
+    def ev_power_entity(self, options, switch):
+        """The car's metered charging power; the gateway uses its admitted source."""
+        powers = sorted({m["power"] for m in self.ev_candidates(options) if isinstance(m.get("power"), str)})
+        return powers[0] if powers else None
+
+    def ev_mapping(self, options):
+        candidates = self.ev_candidates(options)
         targets = {(m.get("control_entity_id"), m.get("minimum_value"),
                     m.get("maximum_value")) for m in candidates}
         if len(targets) != 1:
@@ -430,7 +570,20 @@ class DeviceOperations:
             raise ControlPlanError("planned EV current exceeds its slot envelope")
         self.check_targets("ev", [entity, switch])
         await self.capture("ev", options, [entity, switch])
-        if current == 0 or connected in ("off", "false", "disconnected") or soc >= target_soc:
+        disconnected = connected in ("off", "false", "disconnected")
+        forced = await self.ev_charge_override(options, soc, disconnected, low, high)
+        if forced is not None:
+            # The override is a floor on the plan, within the charger's reviewed range.
+            current = max(current, forced["current_a"])
+            slot_minimum, slot_maximum = low, high
+            # Live priority sizes the car from this, also in other owners' decisions.
+            self.ev_override.live = dict(current_a=current, slack_h=forced["slack_h"],
+                                         urgent=forced["slack_h"] <= URGENT_SLACK_H,
+                                         started_at=forced["started_at"])
+            target_soc = forced["target_soc"]
+            slot = {**slot, "spare_house_w": None}
+        if current == 0 or disconnected or soc >= target_soc:
+            await self.clear_outside_stop("ev")
             reason = ("plan requests charging off" if current == 0 else
                       "vehicle disconnected" if connected in ("off", "false", "disconnected") else
                       "charge target reached")
@@ -440,6 +593,39 @@ class DeviceOperations:
                         if connected in ("off", "false", "disconnected") and soc < target_soc else None),
                     "reason": "off slot, disconnected, or charge target reached",
                     "decision": {"kind": "ev", "charging": False, "current_a": 0, "reason": reason}}
+        if forced is not None and (stopped := self.outside_stop_started("ev")) and forced["started_at"] > stopped:
+            # Setting an override is an explicit request to charge now.
+            await self.clear_outside_stop("ev")
+        if (forced is not None and soc >= forced["target_soc"] - CAR_STOP_SHORT
+                and self.actuator_state(switch).state == "off"
+                and self.ownership.records["ev"].get("last_commands", {}).get(switch) == "on"):
+            # The car stopped itself at the limit SHS raised, often one point
+            # short of it: the target is reached, not stopped outside SHS.
+            await self.end_ev_charge_override(options)
+            await self.command(switch, "off")
+            await self.clear_outside_stop("ev")
+            return {"state": "stopped", "requested_current_a": 0,
+                    "reason": "The charge override reached its target; the car follows the plan again.",
+                    "decision": {"kind": "ev", "charging": False, "current_a": 0,
+                                 "reason": "charge override target reached"}}
+        if forced is not None and self.car_stopped_itself("ev", options, switch):
+            # SHS's own switch is still on: a stop in the car's app ends the
+            # override, and the car stays stopped so it can be unplugged.
+            await self.end_ev_charge_override(options)
+            return {"state": "stopped", "requested_current_a": 0,
+                    "reason": "The car stopped charging outside SHS, so the charge override has ended.",
+                    "decision": {"kind": "ev", "charging": False, "current_a": 0,
+                                 "reason": "charging stopped outside SHS"}}
+        resumes = await self.outside_stop_pause("ev", switch)
+        if resumes is not None:
+            if forced is not None:
+                await self.end_ev_charge_override(options)
+            return {"state": "stopped", "requested_current_a": current,
+                    "reason": ("Charging was stopped outside SHS. Planned charging resumes "
+                               "after a minute unless the car is unplugged."),
+                    "resumes_at": resumes.isoformat(),
+                    "decision": {"kind": "ev", "charging": False, "current_a": 0,
+                                 "reason": "charging stopped outside SHS"}}
         native = self.actuator_state(entity).attributes
         available = current
         if current > finite(native["max"]):
@@ -454,6 +640,7 @@ class DeviceOperations:
         admitted = await self.ev_import_current(entity, switch, available, max(low, slot_minimum),
             maximum=min(high, slot_maximum), spare_house_w=slot.get('spare_house_w'),
             hold_spare_increase=slot.get('hold_spare_increase', False))
+        admitted = self.ev_raise_held(entity, admitted, self.ev_power_entity(options, switch))
         if admitted == 0:
             # Zero is a charging pause, not necessarily a supported number
             # setting. Keep the scheduled target so meter events can resume it.
@@ -462,6 +649,16 @@ class DeviceOperations:
                     'reason': 'House import capacity is below the minimum charging current.',
                     'decision': {'kind': 'ev', 'charging': False, 'current_a': 0}}
         await self.command(entity, admitted)
+        if forced is not None:
+            await self.command(switch, "on")
+            result = {"state": "commanded" if admitted >= current else "limited",
+                      "requested_current_a": admitted, "reason": forced["reason"],
+                      "charge_override": forced["row"],
+                      "decision": {"kind": "ev", "charging": True, "current_a": admitted}}
+            if admitted < current:
+                result["reason"] += (f" House import capacity allows {admitted:g} A for now." if admitted < available
+                                     else f" The car reports a limit of {available:g} A for now.")
+            return result
         if admitted > current:
             return {"state": "commanded", "requested_current_a": admitted,
                     "reason": f"Using spare house capacity at {admitted:g} A. The plan requests {current:g} A.",
@@ -479,6 +676,156 @@ class DeviceOperations:
         return {"state": "commanded", "requested_current_a": current,
                 "reason": "current and charge switch accepted; delivered power not inferred",
                 "decision": {"kind": "ev", "charging": True, "current_a": current}}
+
+    async def outside_stop_pause(self, device, switch):
+        """Pause planned charging for a minute after a stop made outside SHS.
+
+        A car cannot be unplugged while it is charging (user requirement,
+        20 November 2026), so switching such a stop straight back would trap
+        the cable. The pause is journalled; it is not a release. A switch that
+        has not reported charging since SHS switched it on is SHS's own command
+        still landing, never an outside stop.
+        """
+        if self.verifying:
+            return None
+        record = self.ownership.records[device]
+        reading = self.actuator_state(switch)
+        state = reading.state
+        commanded = record.get("last_commands", {}).get(switch)
+        now = datetime.now(timezone.utc)
+        until = record.get("outside_stop_until")
+        before = (until, record.get("charging_seen"))
+        if state == "on":
+            record.pop("outside_stop_until", None)
+            until = None
+            if commanded == "on" and self.reported_since_return(switch, reading):
+                # Tessie's echo of SHS's own switch-on is not the car charging.
+                record["charging_seen"] = True
+        elif until is not None and now < datetime.fromisoformat(until):
+            pass
+        elif until is not None:
+            record.pop("outside_stop_until")
+            until = None
+        elif commanded == "on" and (record.get("charging_seen") or self.switched_off_after_landing(switch, reading)):
+            until = (now + timedelta(seconds=OUTSIDE_STOP_PAUSE_SECONDS)).isoformat()
+            record["outside_stop_until"] = until
+            # The switch is already off; SHS starts it again only after the pause.
+            record["last_commands"][switch] = "off"
+            record.pop("charging_seen", None)
+            _LOGGER.warning("%s was switched off outside SHS; planned charging pauses until %s", switch, until)
+        else:
+            record.pop("charging_seen", None)
+        if (until, record.get("charging_seen")) != before:
+            await self.save()
+        if until is None:
+            self.device_deadline("outside_stop", None)
+            return None
+        resumes = datetime.fromisoformat(until)
+        self.device_deadline("outside_stop", resumes)
+        return resumes
+
+    def outside_stop_started(self, device):
+        record = self.ownership.records.get(device) or {}
+        until = record.get("outside_stop_until")
+        if until is None:
+            return ""
+        return (datetime.fromisoformat(until) - timedelta(seconds=OUTSIDE_STOP_PAUSE_SECONDS)).isoformat()
+
+    async def ev_charge_override(self, options, soc, disconnected, low, high):
+        """The manual override's current, or None once it has ended or is absent.
+
+        See docs/ev-charge-override.md. The override only adds charging: it
+        never writes a setting while the device is not Controlling, and the
+        charge limit it raised is the only setting it hands back.
+        """
+        store = getattr(self, "ev_override", None)
+        if store is None or self.verifying or store.active is None:
+            return None
+        row = store.active
+        target = row["target_soc"] / 100
+        if row.get("ending") or disconnected or soc >= target:
+            await self.end_ev_charge_override(options)
+            return None
+        limit_entity = options.get("ev_target_soc_entity")
+        if (limit_entity and limit_entity.startswith("number.") and row.get("raised_limit") is None
+                and self.fraction(limit_entity) < target):
+            limit = self.actuator_state(limit_entity)
+            saved = finite(limit.state)
+            saved = int(saved) if saved.is_integer() else saved
+            raised = rounded_limit(row["target_soc"], limit.attributes)
+            await self.command(limit_entity, raised)
+            await store.record_limit(saved, raised)
+        remaining = options.get("ev_energy_remaining_entity")
+        size = capacity_kwh(soc, finite(self.state(remaining).state) if remaining else None)
+        now = datetime.now(timezone.utc)
+        deadline = store.deadline()
+        if size is None:
+            current, need = high, None
+        else:
+            need = charge_need_kwh(soc, target, size, efficiency(options))
+            current = override_current(need, deadline, now, low, high)
+        slack = override_slack_h(need, deadline, now, high)
+        self.device_deadline("charge_override", now + timedelta(minutes=5))
+        if deadline is None:
+            by = " as fast as possible"
+        else:
+            minutes = max(0, int((deadline - now).total_seconds() // 60))
+            by = f" within {minutes // 60} h {minutes % 60} min"
+        return {"current_a": current, "target_soc": target, "started_at": row["started_at"],
+                "slack_h": slack, "row": {**row, "need_kwh": need},
+                "reason": f"Charge override to {row['target_soc']:g}%{by}."}
+
+    async def end_ev_charge_override(self, options):
+        """Hand back the charge limit only if the car still reports what SHS set."""
+        store = self.ev_override
+        row = store.active
+        limit_entity = options.get("ev_target_soc_entity")
+        if row and row.get("raised_limit") is not None and limit_entity:
+            state = self.state(limit_entity)
+            try:
+                unchanged = abs(finite(state.state) - row["raised_limit"]) < 1e-6
+            except (TypeError, ValueError):
+                unchanged = False
+            if unchanged:
+                await self.command(limit_entity, row["saved_limit"])
+        await store.clear()
+        (self.ownership.records.get("ev") or {}).pop("override_drawn", None)
+        self.device_deadline("charge_override", None)
+
+    def car_stopped_itself(self, device, options, switch):
+        """The car drew power during the override and has drawn none for a minute.
+
+        With the charger switch still on, only the car (its app, its screen)
+        stops the charge. A car that stopped at its target is handled first.
+        """
+        record = self.ownership.records[device]
+        if self.verifying or self.actuator_state(switch).state != "on" or record.get("last_commands", {}).get(switch) != "on":
+            record.pop("override_drawn", None)
+            return False
+        entity = self.ev_power_entity(options, switch)
+        reading = self.state(entity) if entity else None
+        if reading is None or reading.state in ("unknown", "unavailable"):
+            return False
+        try:
+            watts = finite(reading.state) * (1000 if reading.attributes.get("unit_of_measurement") == "kW" else 1)
+        except (TypeError, ValueError):
+            return False
+        if watts >= CAR_DRAWING_W:
+            record["override_drawn"] = True
+            return False
+        changed = getattr(reading, "last_changed", None) or getattr(reading, "last_updated", None)
+        return bool(record.get("override_drawn") and watts < CAR_IDLE_W and changed is not None
+                    and datetime.now(timezone.utc) - changed >= timedelta(seconds=CAR_STOP_SECONDS))
+
+    async def clear_outside_stop(self, device):
+        record = self.ownership.records.get(device)
+        if self.verifying or record is None:
+            return
+        if "outside_stop_until" in record or "charging_seen" in record:
+            record.pop("outside_stop_until", None)
+            record.pop("charging_seen", None)
+            await self.save()
+        self.device_deadline("outside_stop", None)
 
     def pool_temperature(self, entity, *, read_state=None):
         """Use the filtered temperature and validate availability of its raw source."""
@@ -673,6 +1020,42 @@ class DeviceOperations:
             return {"state": "unsupported", "reason": self.holding(device, command["reason"]),
                     "execution_available_entities": available}
         kind = mapping["control_type"]
+        errors = execution_setup_errors(mapping)
+        if errors:
+            raise ValueError("; ".join(errors))
+        interval_heat = command["type"] == "heating_schedule"
+        heat_requested = command.get("heating") if interval_heat else None
+        if interval_heat:
+            model = next(m for m in models if m["key"] == key)
+            if kind != "setpoint" or model.get("category") != "heating" or model.get("load_type") not in ("fixed_full_load", "duty_cycle", "inverter"):
+                raise ControlPlanError("Interval heating requires a reviewed room Setpoint control")
+            values = []
+            for entity in actuator_targets(mapping):
+                state = self.actuator_state(entity)
+                attrs = state.attributes
+                if entity.startswith("climate."):
+                    ambient = attrs.get("current_temperature")
+                    low, high, step = attrs.get("min_temp"), attrs.get("max_temp"), attrs.get("target_temp_step")
+                    if state.state == "off" and not heat_requested:
+                        return {"state": "commanded", "reason": "The scheduled thermostat is already Off",
+                                "decision": {"kind": "setpoint", "heating": False}}
+                else:
+                    sensor = mapping["temperature_entity_id"]
+                    observed = self.state(sensor)
+                    ambient = room_temperature(sensor, observed.state, observed.attributes, self.inputs.temperature_unit())
+                    low, high, step = attrs.get("min"), attrs.get("max"), attrs.get("step")
+                try:
+                    ambient = finite(ambient)
+                except (TypeError, ValueError) as error:
+                    raise ControlObservationError("Live ambient temperature is unavailable", entity,
+                        "Check the thermostat's current temperature; its settings are retained.") from error
+                try:
+                    values.append(heating_setpoint(heat_requested, ambient, low, high, step))
+                except (TypeError, ValueError) as error:
+                    raise ControlPlanError(str(error)) from error
+            if len(values) != 1:
+                raise ControlPlanError("Interval heating requires exactly one native control")
+            command = {"type": "setpoint", "target_c": values[0]}
         room_relay = command["type"] == "room_relay"
         if room_relay:
             if (kind != "switch_schedule" or command["room_key"] != mapping.get("room_area_id")
@@ -681,9 +1064,6 @@ class DeviceOperations:
                 raise ControlPlanError("The planned room no longer matches the heater's reviewed room and sensor")
         elif command["type"] != kind:
             raise ValueError("the website command does not match the reviewed local method")
-        errors = execution_setup_errors(mapping)
-        if errors:
-            raise ValueError("; ".join(errors))
         targets = actuator_targets(mapping)
         # Every enabled owner reserves its targets, even before it captures a
         # baseline. This refuses both sides of an overlap before either writes.
@@ -720,6 +1100,23 @@ class DeviceOperations:
                 await self.command(entity, 'heat')
                 if not self.matches(entity, 'heat'):
                     raise HeatingDeferred('Resuming scheduled heating')
+        reactivated = False
+        if (target_c is None and kind == 'setpoint' and model.get('category') == 'heating'
+                and device_planning_path(model) == 'room' and targets[0].startswith('climate.')
+                and self.matches(targets[0], 'off')):
+            entity = targets[0]
+            mode = device_mode(options, device)
+            if mode != ('control_verification' if self.verifying else 'controlling'):
+                raise ControlPlanError('Room Heat activation requires heating control permission')
+            if self.shed_scheduled_heat(entity, self.actuator_state(entity)):
+                return self.scheduled_heat_limited()
+            self.check_room_heat_activation(entity, command['target_c'])
+            record = await self.capture(device, options, targets)
+            # Heat may start at the saved target, even when the plan will lower it.
+            reactivated = entity in record.get('last_commands', {})
+            await self.command(entity, 'heat', room_activation_target=command['target_c'])
+            if not self.matches(entity, 'heat'):
+                raise HeatingDeferred('Waiting for the room thermostat to report Heat')
         commanded = dict(record.get("last_commands", {})) if record else {}
         for entity in commanded:
             # Unavailable is unknown, never an external change.
@@ -750,7 +1147,7 @@ class DeviceOperations:
                         raise ValueError("temperature control must use Celsius")
                     step, origin = finite(state.attributes.get("step", 1)), finite(state.attributes["min"])
                 values[entity] = rounded_setpoint(command["target_c"], origin, step)
-            if "room_target_c" in command and self.shed_scheduled_heat(targets[0], self.actuator_state(targets[0])):
+            if ("room_target_c" in command or interval_heat and heat_requested) and self.shed_scheduled_heat(targets[0], self.actuator_state(targets[0])):
                 await self.pause_thermostat(device, options, targets[0], accepted=values[targets[0]])
                 return self.scheduled_heat_limited()
         else:
@@ -770,11 +1167,17 @@ class DeviceOperations:
                     return self.scheduled_heat_limited()
             else:
                 on = command["permitted"] if kind == "permit_inhibit" else command["on_seconds"] == 900
+                if on and model.get("category") == "heating" and self.shed_scheduled_heat(targets[0], self.actuator_state(targets[0])):
+                    await self.capture(device, options, targets)
+                    await self.command(targets[0], 'off')
+                    return self.scheduled_heat_limited()
             if water:
                 on = self.heating_permission_for(mapping,commanded,command["permitted"],demand)
             values = {entity: "on" if on else "off" for entity in targets}
         reverted = {entity: state for entity, state in outside.items()
                     if target_c is None and entity in values and not self.matches(entity, values[entity])}
+        if reactivated:
+            reverted[targets[0]] = 'off'
         if reverted and not self.verifying:
             _LOGGER.warning("%s: switching back %s, changed outside SHS", device,
                             ", ".join(f"{entity} ({state})" for entity, state in reverted.items()))
@@ -786,7 +1189,8 @@ class DeviceOperations:
         record.pop('heating_pause', None)
         await self.save()
         if kind == "setpoint":
-            decision = {"kind": kind, "target_c": sorted(set(values.values()))}
+            decision = {"kind": kind, "target_c": sorted(set(values.values())),
+                        **({"heating": heat_requested} if interval_heat else {})}
         elif kind == "switch_schedule":
             decision = {"kind": kind, "on": on}
         else:

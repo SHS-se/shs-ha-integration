@@ -196,6 +196,158 @@ class HeatingOverridesTests(IsolatedAsyncioTestCase):
             return await self.physical.perform({**request, 'headroom_reserved': True})
         return native, apply
 
+    async def test_interval_heat_targets_follow_live_ambient_and_not_a_planner_temperature(self):
+        self.models[0]['load_type'] = 'duty_cycle'
+        native = self.states['climate.heater']
+        native.attributes.update(current_temperature=19.5, target_temp_step=.5)
+        slot = dict(start=datetime.now(timezone.utc).isoformat(),
+                    device_commands={'heater': {'type':'heating_schedule', 'heating':True}})
+        async def apply():
+            request = device_intent(OWNER, 'apply', self.plan, slot, configuration_revision=1, policy_revision=1)
+            return await self.physical.perform({**request, 'headroom_reserved':True})
+        self.assertIsNone((await apply())['error'])
+        self.assertEqual(native.attributes['temperature'], 21)
+        native.attributes['current_temperature'] = 22
+        self.assertIsNone((await apply())['error'])
+        self.assertEqual(native.attributes['temperature'], 23.5)
+        slot['device_commands']['heater']['heating'] = False
+        self.assertIsNone((await apply())['error'])
+        self.assertEqual(native.attributes['temperature'], 20.5)
+        self.assertEqual(native.state, 'heat')
+        calls = list(self.calls)
+        native.attributes['current_temperature'] = None
+        self.assertEqual((await apply())['error']['kind'], 'observation')
+        self.assertEqual(self.calls, calls)
+        self.assertEqual(native.attributes['temperature'], 20.5)
+        native.attributes['current_temperature'] = 'unknown'
+        self.assertEqual((await apply())['error']['kind'], 'observation')
+        self.assertEqual(self.calls, calls)
+        native.attributes['current_temperature'] = 34
+        slot['device_commands']['heater']['heating'] = True
+        self.assertEqual((await apply())['error']['kind'], 'plan')
+        self.assertEqual(self.calls, calls)
+
+    async def test_full_quarter_relay_reports_live_import_curtailment_and_resumes(self):
+        self.options['device_control_mappings']['heater'].update(control_type='switch_schedule',
+            actuator_entity_ids=['switch.heater'])
+        self.models[0].update(control_type='switch_schedule',load_type='fixed_full_load')
+        slot = dict(start=datetime.now(timezone.utc).isoformat(),
+                    device_commands={'heater':{'type':'switch_schedule','on_seconds':900}})
+        async def write(domain, service, data, blocking):
+            self.calls.append(service)
+            self.states[data['entity_id']].state = service.removeprefix('turn_')
+        self.hass.services.async_call = write
+        async def apply():
+            request = device_intent(OWNER, 'apply', self.plan, slot, configuration_revision=1, policy_revision=1)
+            return await self.physical.perform({**request,'headroom_reserved':True})
+        self.capacity.scheduled_heat_shed.return_value = True
+        limited = await apply()
+        self.assertIsNone(limited['error'])
+        self.assertEqual(limited['result']['state'], 'limited')
+        self.assertTrue(limited['result']['heating_curtailed'])
+        self.assertEqual(self.states['switch.heater'].state, 'off')
+        self.capacity.scheduled_heat_shed.return_value = False
+        self.assertIsNone((await apply())['error'])
+        self.assertEqual(self.states['switch.heater'].state, 'on')
+
+    async def test_interval_heating_off_never_activates_an_off_thermostat(self):
+        self.models[0]['load_type'] = 'fixed_full_load'
+        native = self.states['climate.heater']; native.state = 'off'
+        native.attributes.update(current_temperature=20, target_temp_step=1)
+        slot = dict(start=datetime.now(timezone.utc).isoformat(),
+                    device_commands={'heater': {'type':'heating_schedule', 'heating':False}})
+        request = device_intent(OWNER, 'apply', self.plan, slot, configuration_revision=1, policy_revision=1)
+        self.assertIsNone((await self.physical.perform({**request,'headroom_reserved':True}))['error'])
+        self.assertFalse(self.calls)
+        self.assertEqual(native.state, 'off')
+
+    async def test_scheduled_heat_from_off_reserves_start_and_hands_back_both_native_settings(self):
+        native, apply = self.scheduled_thermostat(temperature=29, current_temperature=18, hvac_action='off')
+        native.state = 'off'
+        self.capacity.scheduled_heat_shed.return_value = True
+        self.assertTrue((await apply())['result']['heating_curtailed'])
+        self.assertFalse(self.calls)
+        self.capacity.scheduled_heat_shed.return_value = False
+        self.physical.external_ready = Mock(return_value=False)
+        denied = await apply()
+        self.assertIsNotNone(denied['error'])
+        self.assertFalse(self.calls)
+        self.physical.external_ready.assert_called_with(OWNER, entity='climate.heater', value='heat',
+                                                        require_battery_release=False)
+        self.physical.external_ready.return_value = True
+        first = await apply()
+        self.assertIsNone(first['error'])
+        self.assertNotIn('reverted_external_change', first['result'])
+        self.assertEqual(self.calls, ['set_hvac_mode', 'set_temperature'])
+        record = self.store.saved['records'][OWNER]
+        self.assertEqual((record['original_hvac_modes'], record['originals']),
+                         ({'climate.heater': 'off'}, {'climate.heater': 29}))
+
+        native.state = 'off'  # An outside change while Controlling is corrected.
+        corrected = await apply()
+        self.assertIsNone(corrected['error'])
+        self.assertEqual(corrected['result']['reverted_external_change'], {'climate.heater': 'off'})
+        self.assertEqual(self.calls[-1], 'set_hvac_mode')
+        self.assertEqual((native.state, native.attributes['temperature']), ('heat', 22))
+        await self.physical.load()
+        self.physical.external_ready.return_value = False  # No capacity to raise a live target at release.
+        result = await self.physical.perform(self.intent('release'))
+        self.assertIsNone(result['error'], result)
+        self.assertEqual([(c['service'], c['data'].get('hvac_mode')) for c in result['diagnostics']['commands']],
+                         [('set_hvac_mode', 'off'), ('set_temperature', 'off')])
+        self.assertEqual((native.state, native.attributes['temperature']), ('off', 29))
+        self.assertNotIn(OWNER, self.physical.ownership.records)
+
+    async def test_handover_supersedes_pending_target_when_old_off_target_still_reads_equal(self):
+        native, apply = self.scheduled_thermostat(temperature=29, current_temperature=18, hvac_action='idle')
+        native.state = 'off'
+        self.assertIsNone((await apply())['error'])
+        # The equipment still reads its old value while the different scheduled
+        # target remains outstanding in the capacity journal.
+        native.attributes['temperature'] = 29
+        self.physical.native_executor.capacity = SimpleNamespace(
+            requires_command=lambda entity, value: value == 29, check_command=lambda cmd: None,
+            mark_dispatch=lambda cmd: None)
+        result = await self.physical.perform(self.intent('release'))
+        self.assertIsNone(result['error'])
+        self.assertEqual([(cmd['data'], cmd['called']) for cmd in result['diagnostics']['commands']], [
+            ({'entity_id':'climate.heater', 'hvac_mode':'off'}, True),
+            ({'entity_id':'climate.heater', 'temperature':29, 'hvac_mode':'off'}, True)])
+        self.assertNotIn(OWNER, self.physical.ownership.records)
+
+    async def test_accepts_room_setpoint_when_off_thermostat_omits_hvac_action(self):
+        native, apply = self.scheduled_thermostat(temperature=25, current_temperature=18)
+        native.state = 'off'
+        self.assertNotIn('hvac_action', native.attributes)
+        self.assertIsNone((await apply())['error'])
+        self.assertEqual(self.calls, ['set_hvac_mode', 'set_temperature'])
+        self.assertEqual((native.state, native.attributes['temperature']), ('heat', 22))
+
+    async def test_activation_holds_until_native_capabilities_and_heat_readback_arrive(self):
+        native, apply = self.scheduled_thermostat(temperature=25, current_temperature=18, hvac_action='off')
+        native.state = 'off'
+        native.attributes['hvac_modes'] = ['off', 'cool']
+        self.assertEqual((await apply())['error']['kind'], 'observation')
+        self.assertFalse(self.calls)
+        native.attributes['hvac_modes'].append('heat')
+        self.hass.services.async_call = AsyncMock()
+        self.assertIsNotNone((await apply())['error'])
+        self.hass.services.async_call.assert_awaited_once()
+        self.assertEqual(self.hass.services.async_call.await_args.args[1], 'set_hvac_mode')
+        self.assertEqual(self.store.saved['records'][OWNER]['originals'], {'climate.heater': 25})
+        native.state = 'heat'
+        self.assertIsNone((await apply())['error'])
+        self.assertEqual(self.hass.services.async_call.await_args.args[1], 'set_temperature')
+
+    async def test_other_hvac_modes_and_non_room_devices_are_never_activated(self):
+        native, apply = self.scheduled_thermostat(temperature=25, current_temperature=18, hvac_action='idle')
+        native.state = 'cool'
+        self.assertIsNotNone((await apply())['error'])
+        native.state = 'off'
+        self.models[0]['category'] = 'other'
+        self.assertIsNotNone((await apply())['error'])
+        self.assertFalse(self.calls)
+
     async def test_pause_moves_only_the_setpoint_and_restores_the_accepted_target(self):
         # User requirement, 10 November 2026. Master bathroom: 21 °C left the
         # thermostat idle at 20.5 °C and 22 °C started it; Off blanks its display.
@@ -292,6 +444,7 @@ class HeatingOverridesTests(IsolatedAsyncioTestCase):
         heating = load_adapter('heating_entities.py', {'callback': lambda fn: fn,
             'equipment_device_info': equipment.equipment_device_info})
         number = load_adapter('number.py', {'HeatingEntity': heating.HeatingEntity, 'NumberEntity': object,
+                                            'EvOverrideEntity': type('EvOverrideEntity', (), {}),
             'NumberDeviceClass': SimpleNamespace(TEMPERATURE='temperature', DURATION='duration'),
             'NumberMode': SimpleNamespace(BOX='box')})
         entry = SimpleNamespace(entry_id='home', data={'device_token_id': 'token'},
@@ -591,6 +744,28 @@ class HeatingCapacityTests(IsolatedAsyncioTestCase):
         self.assertEqual(list(caps), ['device@switch.second'])
         self.assertEqual(caps['device@switch.second']['heating'], {OWNER:1})
 
+
+    async def test_newest_wins_between_a_charge_override_and_a_room_override(self):
+        # docs/ev-charge-override.md: the override set most recently keeps the capacity.
+        from shs_core.ev_charge_override import EvChargeOverride
+        from shs_core.heating_overrides import heating_room
+        self.make_room()
+        self.source.ev_override_newer.__globals__['heating_room'] = heating_room
+        now = self.service.heating.now()
+        zone = self.service.heating.value['zones'][OWNER]
+        self.service.heating.value['order'].append('ev')
+        store = EvChargeOverride(SimpleNamespace(), lambda: None)
+        store.value['active'] = dict(target_soc=90, deadline=None, started_at=now.isoformat(),
+                                     saved_limit=None, raised_limit=None)
+        store.live = dict(current_a=16, slack_h=-1000.0, urgent=True, started_at=now.isoformat())
+        self.service.ev_override = store
+        cap = {'owner':'ev', 'heating':{OWNER:1}}
+        zone['started_at'] = (now - timedelta(minutes=10)).isoformat()
+        self.assertTrue(self.source.ev_override_newer(OWNER))
+        self.assertFalse(self.source.heating_cap_current(cap), 'the newer car is not cut back for the room')
+        zone['started_at'] = (now + timedelta(minutes=1)).isoformat()
+        self.assertFalse(self.source.ev_override_newer(OWNER))
+        self.assertTrue(self.source.heating_cap_current(cap), 'a newer room may cut the car back')
 
     async def test_a_paused_thermostat_releases_only_measured_watts(self):
         capacity = empty_capacity()

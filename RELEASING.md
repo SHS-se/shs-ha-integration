@@ -70,18 +70,27 @@ without it.
 
 `scripts/deploy.sh` does all of this from a committed, bumped change: it pushes
 `main`, waits for the Beta workflow, downloads the published version through
-HACS, restarts Home Assistant, and reports whether the integration loaded. It
-asks HACS for that exact version, so the beta toggle is not needed. It deploys
-the app the same way: it waits for the SHS app workflow to publish the image for
+Marketplace (Home Assistant 2026.11+), restarts Home Assistant, and reports whether
+the integration loaded. It requests that exact version, so the beta toggle is not
+needed. It deploys the app the same way: it waits for the SHS app workflow to publish the image for
 the version in `web/package.json`, reloads the Supervisor's app store, and
 updates the installed app to it. Whichever of the two is already installed is
-skipped, so an app-only change neither publishes a HACS release nor restarts
-Home Assistant. It logs in
+skipped. Marketplace's `pending-restart` status also completes an interrupted
+deployment whose download finished before the restart. It logs in
 as root over the Home Assistant OS host's SSH on port 22222 (set up by the
 HassOS SSH port 22222 Configurator add-on) and runs its Home Assistant steps
-inside the Advanced SSH & Web Terminal add-on's container, whose Supervisor
-token means no Home Assistant credentials are needed. `HA_HOST` and `HA_PORT`
+inside the Advanced SSH & Web Terminal app's container. Its Supervisor token
+authorizes restarts and app updates. `HA_HOST` and `HA_PORT`
 override the destination, `192.168.10.20` on port 22222.
+
+Set `HA_TOKEN` to a long-lived Home Assistant access token belonging to an
+administrator who has read and accepted the warning in **Settings → Marketplace**.
+Marketplace acceptance is per user: accepting it in your browser does not authorize
+the SSH app's Supervisor service account. The script uses your token for the
+Marketplace WebSocket API, keeping it off command lines and disk. It runs that
+client inside the Home Assistant container with its existing Python libraries.
+It checks access before pushing, never accepts the warning itself, and reports
+Marketplace's error code and message directly when an install fails.
 
 **Why `beta` and not `rc`:** HACS asks `AwesomeVersion` whether a version is a
 beta, and it only recognises `beta`/`b` as a marker. `0.4.0-rc.1` reports

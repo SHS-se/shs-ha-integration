@@ -6,16 +6,29 @@ from homeassistant.components.recorder import get_instance
 from homeassistant.components.recorder.history import get_significant_states
 from homeassistant.components.recorder.statistics import statistics_during_period, statistic_during_period
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import device_registry, entity_registry
 from .shs_core.grid_capacity import positive_power, power_setting_value, setting_peak_key
 from .shs_core.household_ports import HouseholdReadError
+from .shs_core.probe_evidence import probe_source_topology
 
 _LOGGER = logging.getLogger(__name__)
+
+class _DeviceLookup:
+    """Look devices up by id; `DeviceRegistry.devices` stops being a mapping in 2027.9."""
+
+    def __init__(self, registry):
+        self.get = registry.async_get
+
 
 class RecorderSource:
     """Read source rows; aggregation and planning belong to the household."""
 
     def __init__(self, hass):
         self.hass = hass
+
+    async def probe_sources(self, entities):
+        return probe_source_topology(entities, entity_registry.async_get(self.hass).entities,
+            _DeviceLookup(device_registry.async_get(self.hass)), self.hass.states.get)
 
     async def power_peaks(self, entities):
         """Aggregate all retained short/long-term maxima, normalized by Recorder."""

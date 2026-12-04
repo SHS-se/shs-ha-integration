@@ -336,6 +336,8 @@ def controller_explanation(device, mode, status, slot=None):
             if device == 'ev' and 'ev_target_current_a' in slot:
                 current = slot['ev_target_current_a']
                 planned = f'The plan requests charging at {current:g} A.' if current else 'The plan requests no car charging now.'
+                if status.get('charge_override'):
+                    planned += ' The charge override takes precedence until it ends.'
             elif device == 'pool' and 'pool_w' in slot:
                 planned = ('The plan has no new pool instruction; existing settings are retained.'
                            if 'pool_permitted' in slot and slot['pool_permitted'] is None else
@@ -344,6 +346,7 @@ def controller_explanation(device, mode, status, slot=None):
                 command = slot_command(slot, device.removeprefix('device:'))
                 kind = command.get('type')
                 if kind == 'setpoint': planned = f"The plan requests a temperature of {command['target_c']:g} °C."
+                elif kind == 'heating_schedule': planned = 'The plan requests heating now.' if command['heating'] else 'The plan requests no heating now.'
                 elif kind == 'room_relay': planned = f"The room target is {command['target_c']:g} °C."
                 elif kind == 'switch_schedule': planned = 'The plan requests this device to be on.' if command['on_seconds'] else 'The plan requests this device to be off.'
                 elif kind == 'permit_inhibit': planned = 'The plan allows this device to run.' if command['permitted'] else 'The plan requests a pause.'

@@ -187,6 +187,31 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         engine.publish_ui=dashboard.publish_runtime
         return dashboard
 
+    async def test_room_connections_action_uses_local_authority_without_changing_permissions(self):
+        from unittest.mock import AsyncMock
+        engine = self.engine()
+        await engine.load()
+        await engine.activate()
+        engine.editor.context = {'area_names': {'hall': 'Hall', 'office': 'Office'}}
+        client = engine.household.client
+        with (patch.object(client, 'read_room_connections', AsyncMock(return_value={'connections': []})),
+              patch.object(client, 'publish_room_connections', AsyncMock(side_effect=lambda document: document))):
+            await engine.room_connections.sync(engine.environment)
+        before = deepcopy(engine.configuration.options())
+        native = deepcopy(self.configuration.options())
+        with (patch.object(engine.editor, 'refresh_catalog', AsyncMock()),
+              patch.object(engine.editor, 'view', AsyncMock(return_value={'saved': True}))):
+            result = await engine.editor.action('save_room_connections', {
+                'expected_revision': engine.configuration.revision, 'request_id': 'save-map',
+                'connections': [{'rooms': ['office', 'hall']}]})
+        self.assertEqual(result, {'saved': True})
+        after = engine.configuration.options()
+        self.assertEqual(after['room_connections']['connections'], [{'rooms': ['hall', 'office']}])
+        self.assertEqual({k: v for k, v in after.items() if k != 'room_connections'},
+                         {k: v for k, v in before.items() if k != 'room_connections'})
+        self.assertEqual(self.configuration.options(), native)
+        self.assertEqual(self.native_calls, [])
+
     async def test_ha_projection_failure_is_visible_without_a_successful_ha_publication(self):
         from unittest.mock import AsyncMock
         engine=self.engine()
@@ -251,6 +276,280 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         await engine.project()
         source.publish.assert_awaited_once()
         self.assertFalse(self.native_calls)
+
+    async def test_room_probe_endpoint_commits_only_selected_source_and_reads_it_back(self):
+        from aiohttp.test_utils import TestClient, TestServer
+        from shs_app.server import create_app
+        from unittest.mock import AsyncMock
+
+        engine = self.engine()
+        await engine.load()
+        await engine.activate()
+        engine.gateway.connected['contract'] = {'companion_version': 'companion'}
+        dashboard = self.dashboard(engine)
+        room, air, water = 'synthetic_room', 'sensor.synthetic_air', 'sensor.synthetic_water'
+        chip = 'sensor.synthetic_air_chip'
+        self.context['area_names'][room] = 'Synthetic room'
+        for entity in (air, chip):
+            self.context['entity_areas'][entity] = room
+            self.context['entity_names'][entity] = 'Synthetic air'
+            self.context['entity_ids'].append(entity)
+        # The thermometer's own chip temperature, on the same device and under the same name.
+        self.context['entity_device_ids'] = {air: 'device-air', chip: 'device-air'}
+        self.context['diagnostic_entities'] = [chip]
+        request = self.service.source.request
+
+        async def catalog(operation, body):
+            if operation == 'catalog':
+                return dict(context=self.context, states={entity: {
+                    'entity_id': entity, 'state': '21', 'last_updated': datetime.now(timezone.utc).isoformat(),
+                    'attributes': {'unit_of_measurement': '°C', 'device_class': 'temperature', 'state_class': 'measurement'},
+                } for entity in (air, chip)}, preferences={}, meter_areas={})
+            return await request(operation, body)
+
+        self.service.source.request = catalog
+        before = {**engine.configuration.options(), 'rooms': {room: {'temperature_entity_id': water}},
+                  'pool_water_temperature_entity': water}
+        await engine.configuration.commit(engine.configuration.revision, before, 'synthetic-source-setup')
+        await engine.editor.view()
+        before = deepcopy(engine.configuration.options())
+        revision = engine.configuration.revision
+        expected = {**before, 'rooms': {room: {'temperature_entity_id': air}}}
+        body = {'expected_revision': revision, 'request_id': 'synthetic-probe-save',
+                'room_key': room, 'temperature_entity_id': air}
+        with patch.object(engine, 'cloud_job', AsyncMock()):
+            async with TestClient(TestServer(create_app(dashboard, self.root, trusted_peer='127.0.0.1'))) as client:
+                # A device's own internal temperature is not accepted as the room's probe.
+                response = await client.post('/api/configuration/save_room_probe',
+                                             json={**body, 'request_id': 'synthetic-chip', 'temperature_entity_id': chip})
+                refused = await response.json()
+                self.assertEqual(response.status, 409, refused)
+                self.assertIn('own internal temperature', refused['field_errors']['temperature_entity_id'][0])
+                self.assertEqual(engine.configuration.revision, revision)
+                response = await client.post('/api/configuration/save_room_probe', json=body)
+                saved = await response.json()
+                self.assertEqual(response.status, 200, saved)
+                self.assertEqual(saved['revision'], revision + 1)
+                response = await client.post('/api/configuration/get', json={})
+                readback = await response.json()
+                self.assertEqual(response.status, 200, readback)
+                self.assertEqual(readback['configuration']['rooms'][room], expected['rooms'][room])
+                self.assertEqual(readback['configuration']['pool_water_temperature_entity'], water)
+                self.assertEqual(engine.configuration.options(), expected)
+                response = await client.post('/api/configuration/save_room_probe', json=body)
+                self.assertEqual(response.status, 200, await response.json())
+                self.assertEqual(engine.configuration.revision, revision + 1, 'Lost-reply retry is idempotent')
+                response = await client.post('/api/configuration/save_room_probe', json={**body, 'request_id': 'stale-edit'})
+                self.assertEqual(response.status, 409, await response.json())
+                self.assertEqual(engine.configuration.options(), expected)
+        self.assertFalse(self.native_calls, 'Changing an observation never commands a heater')
+
+    async def test_settings_follow_any_entity_home_assistant_renamed_but_not_a_devices_meter(self):
+        """Synthetic entities. A rename is followed by Home Assistant's permanent ID, also after a restart."""
+        engine = self.engine()
+        await engine.load()
+        await engine.activate()
+        outdoor, humidity, meter = 'sensor.synthetic_outdoor', 'sensor.synthetic_humidity', 'sensor.synthetic_heater_energy'
+        options = {**engine.configuration.options(), 'outdoor_temperature_entity': outdoor,
+                   'rooms': {'synthetic_room': {'humidity_entity_id': humidity}},
+                   'device_modes': {meter: 'monitoring'}}
+        await engine.configuration.commit(engine.configuration.revision, options, 'synthetic-rename-setup')
+        identities = {outdoor: 'registry-outdoor', humidity: 'registry-humidity', meter: 'registry-meter'}
+        engine.mirror.context = {**engine.mirror.context, 'entity_ids': sorted(identities), 'entity_registry_ids': dict(identities),
+                                 'entity_names': {}}
+        await engine.follow_entity_renames()
+        self.assertEqual(engine.entity_identities.current(), identities)
+        asked = []
+        request = self.service.source.request
+
+        async def renamed(operation, body):
+            if operation == 'entity_names':
+                asked.append(body['registry_ids'])
+                return {'registry-outdoor': 'sensor.synthetic_garden', 'registry-humidity': 'sensor.synthetic_bath_humidity',
+                        'registry-meter': 'sensor.synthetic_office_heater_energy'}
+            return await request(operation, body)
+
+        self.service.source.request = renamed
+        # The app learns of the renames after a restart: the IDs were kept.
+        from shs_app.entity_identities import EntityIdentities
+        engine.entity_identities = EntityIdentities(engine.entity_identities.store)
+        await engine.entity_identities.load()
+        self.assertEqual(engine.entity_identities.current(), identities)
+        current = ['sensor.synthetic_garden', 'sensor.synthetic_bath_humidity', 'sensor.synthetic_office_heater_energy']
+        engine.mirror.context = {**engine.mirror.context, 'entity_ids': current,
+            'entity_registry_ids': dict(zip(current, ('registry-outdoor', 'registry-humidity', 'registry-meter'))),
+            'entity_names': {'sensor.synthetic_office_heater_energy': 'Office heater energy'}}
+        await engine.follow_entity_renames()
+        options = engine.configuration.options()
+        self.assertEqual(options['outdoor_temperature_entity'], 'sensor.synthetic_garden')
+        self.assertEqual(options['rooms'], {'synthetic_room': {'humidity_entity_id': 'sensor.synthetic_bath_humidity'}})
+        # A device's meter is its identity: kept, with a notice that names the device.
+        self.assertEqual(options['device_modes'], {meter: 'monitoring'})
+        notice = engine.operation_errors['renamed_meter:'+meter]
+        self.assertIn('Office heater energy', notice['title'])
+        self.assertIn('sensor.synthetic_office_heater_energy', notice['detail'])
+        self.assertEqual(asked[0], ['registry-humidity', 'registry-meter', 'registry-outdoor'])
+        # The meter alone is left; it is not asked about again for the same context.
+        await engine.follow_entity_renames()
+        await engine.follow_entity_renames()
+        self.assertEqual(asked[1:], [['registry-meter']])
+        self.assertIn('renamed_meter:'+meter, engine.operation_errors)
+        self.assertEqual(engine.entity_identities.current(), {'sensor.synthetic_garden': 'registry-outdoor',
+            'sensor.synthetic_bath_humidity': 'registry-humidity', meter: 'registry-meter'})
+        self.assertFalse(self.native_calls, 'Following a rename never commands a device')
+
+    async def test_a_rename_lookup_the_gateway_does_not_offer_does_not_stop_the_projection(self):
+        engine = self.engine()
+        await engine.load()
+        await engine.activate()
+        options = {**engine.configuration.options(), 'outdoor_temperature_entity': 'sensor.synthetic_outdoor'}
+        await engine.configuration.commit(engine.configuration.revision, options, 'synthetic-old-gateway')
+        engine.mirror.context = {**engine.mirror.context, 'entity_ids': ['sensor.synthetic_outdoor'],
+                                 'entity_registry_ids': {'sensor.synthetic_outdoor': 'registry-outdoor'}}
+        await engine.follow_entity_renames()
+        engine.mirror.context = {**engine.mirror.context, 'entity_ids': [], 'entity_registry_ids': {}}
+        await engine.follow_entity_renames()  # The fixture gateway refuses the unknown request.
+        self.assertEqual(engine.configuration.options()['outdoor_temperature_entity'], 'sensor.synthetic_outdoor')
+
+    async def test_a_rooms_humidity_sensor_is_optional_and_kept_beside_its_thermometer(self):
+        from aiohttp.test_utils import TestClient, TestServer
+        from shs_app.server import create_app
+        from unittest.mock import AsyncMock
+
+        engine = self.engine()
+        await engine.load()
+        await engine.activate()
+        engine.gateway.connected['contract'] = {'companion_version': 'companion'}
+        dashboard = self.dashboard(engine)
+        room, air, other_air = 'synthetic_room', 'sensor.synthetic_air', 'sensor.synthetic_other_air'
+        damp, elsewhere = 'sensor.synthetic_humidity', 'sensor.synthetic_hall_humidity'
+        self.context['area_names'][room] = 'Synthetic room'
+        self.context['area_names']['synthetic_hall'] = 'Synthetic hall'
+        for entity, area in ((air, room), (other_air, room), (damp, room), (elsewhere, 'synthetic_hall')):
+            self.context['entity_areas'][entity] = area
+            self.context['entity_names'][entity] = entity
+            self.context['entity_ids'].append(entity)
+        request = self.service.source.request
+        temperature = {'unit_of_measurement': '°C', 'device_class': 'temperature', 'state_class': 'measurement'}
+        humidity = {'unit_of_measurement': '%', 'device_class': 'humidity', 'state_class': 'measurement'}
+
+        async def catalog(operation, body):
+            if operation == 'catalog':
+                return dict(context=self.context, states={entity: {
+                    'entity_id': entity, 'state': '50', 'last_updated': datetime.now(timezone.utc).isoformat(),
+                    'attributes': attributes,
+                } for entity, attributes in ((air, temperature), (other_air, temperature), (damp, humidity), (elsewhere, humidity))},
+                    preferences={}, meter_areas={})
+            return await request(operation, body)
+
+        self.service.source.request = catalog
+        before = {**engine.configuration.options(), 'rooms': {room: {'temperature_entity_id': air}}}
+        await engine.configuration.commit(engine.configuration.revision, before, 'synthetic-humidity-setup')
+        await engine.editor.view()
+        revision = engine.configuration.revision
+        body = {'expected_revision': revision, 'request_id': 'synthetic-humidity-save',
+                'room_key': room, 'humidity_entity_id': damp}
+        with patch.object(engine, 'cloud_job', AsyncMock()):
+            async with TestClient(TestServer(create_app(dashboard, self.root, trusted_peer='127.0.0.1'))) as client:
+                # A thermometer, or a humidity sensor in another room, is not the room's humidity.
+                for wrong in (other_air, elsewhere):
+                    response = await client.post('/api/configuration/save_room_humidity',
+                                                 json={**body, 'request_id': 'wrong-' + wrong, 'humidity_entity_id': wrong})
+                    refused = await response.json()
+                    self.assertEqual(response.status, 409, refused)
+                    self.assertIn('humidity sensor in this room', refused['field_errors']['humidity_entity_id'][0])
+                self.assertEqual(engine.configuration.revision, revision)
+                response = await client.post('/api/configuration/save_room_humidity', json=body)
+                self.assertEqual(response.status, 200, await response.json())
+                self.assertEqual(engine.configuration.options()['rooms'][room],
+                                 {'temperature_entity_id': air, 'humidity_entity_id': damp})
+                # Changing the thermometer keeps the humidity sensor, and the reverse.
+                response = await client.post('/api/configuration/save_room_probe', json={
+                    'expected_revision': revision + 1, 'request_id': 'synthetic-probe-change',
+                    'room_key': room, 'temperature_entity_id': other_air})
+                self.assertEqual(response.status, 200, await response.json())
+                self.assertEqual(engine.configuration.options()['rooms'][room],
+                                 {'temperature_entity_id': other_air, 'humidity_entity_id': damp})
+                response = await client.post('/api/configuration/save_room_probe', json={
+                    'expected_revision': revision + 2, 'request_id': 'synthetic-probe-clear',
+                    'room_key': room, 'temperature_entity_id': ''})
+                self.assertEqual(response.status, 200, await response.json())
+                self.assertEqual(engine.configuration.options()['rooms'][room], {'humidity_entity_id': damp})
+                # Clearing the humidity sensor leaves nothing behind for the room.
+                response = await client.post('/api/configuration/save_room_humidity', json={
+                    **body, 'expected_revision': revision + 3, 'request_id': 'synthetic-humidity-clear', 'humidity_entity_id': ''})
+                self.assertEqual(response.status, 200, await response.json())
+                self.assertNotIn(room, engine.configuration.options().get('rooms', {}))
+        self.assertFalse(self.native_calls, 'Choosing an observation never commands a heater')
+
+    async def test_a_rooms_further_thermometers_are_added_and_removed_beside_the_settings(self):
+        from aiohttp.test_utils import TestClient, TestServer
+        from shs_app.server import create_app
+        from unittest.mock import AsyncMock
+
+        engine = self.engine()
+        await engine.load()
+        await engine.activate()
+        engine.gateway.connected['contract'] = {'companion_version': 'companion'}
+        dashboard = self.dashboard(engine)
+        room, air, alarm, elsewhere = 'synthetic_room', 'sensor.synthetic_air', 'sensor.synthetic_alarm_air', 'sensor.synthetic_other_air'
+        chip, plug = 'sensor.synthetic_air_chip', 'sensor.synthetic_plug_chip'
+        self.context['area_names'][room] = 'Synthetic room'
+        # What the gateway says of each temperature sensor: its device, and whether it is a device's internal temperature.
+        self.context['entity_device_ids'] = {air: 'device-air', chip: 'device-air', alarm: 'device-alarm', plug: 'device-plug'}
+        self.context['diagnostic_entities'] = [plug]
+        for entity, area in ((air, room), (alarm, room), (chip, room), (plug, room), (elsewhere, 'another_room')):
+            self.context['entity_areas'][entity] = area
+            self.context['entity_names'][entity] = entity
+            self.context['entity_ids'].append(entity)
+        request = self.service.source.request
+
+        async def catalog(operation, body):
+            if operation == 'catalog':
+                return dict(context=self.context, states={entity: {
+                    'entity_id': entity, 'state': '21', 'last_updated': datetime.now(timezone.utc).isoformat(),
+                    'attributes': {'unit_of_measurement': '°C', 'device_class': 'temperature', 'state_class': 'measurement'},
+                } for entity in (air, alarm, chip, plug, elsewhere)}, preferences={}, meter_areas={})
+            return await request(operation, body)
+
+        self.service.source.request = catalog
+        await engine.configuration.commit(engine.configuration.revision,
+            {**engine.configuration.options(), 'rooms': {room: {'temperature_entity_id': air}}}, 'synthetic-room-setup')
+        before, revision = deepcopy(engine.configuration.options()), engine.configuration.revision
+        with patch.object(engine, 'cloud_job', AsyncMock()):
+            async with TestClient(TestServer(create_app(dashboard, self.root, trusted_peer='127.0.0.1'))) as client:
+                async def post(operation, **body):
+                    response = await client.post(f'/api/configuration/{operation}', json={'room_key': room, **body})
+                    return response.status, await response.json()
+                # Only another thermometer Home Assistant has in this room can be added: not another reading
+                # from the probe's own device, and not a device's own internal temperature.
+                for refused, reason in ((elsewhere, 'in this room'), (air, 'already the room'), ('sensor.synthetic_unknown', 'in this room'),
+                                        (chip, 'same device as the room'), (plug, 'own internal temperature')):
+                    status, reply = await post('add_room_group_thermometer', entity_id=refused)
+                    self.assertEqual(status, 409, reply)
+                    self.assertIn(reason, reply['field_errors']['room_group_thermometer'][0])
+                listed = {entity['entity_id']: entity for entity in (await engine.editor.view())['entities']}
+                self.assertEqual((listed[chip]['device_id'], listed[plug]['diagnostic']), ('device-air', True))
+                self.assertNotIn('diagnostic', listed[alarm])
+                status, reply = await post('add_room_group_thermometer', entity_id=alarm)
+                self.assertEqual(status, 200, reply)
+                shown = reply['room_thermometers'][room]['more']
+                self.assertEqual([member['entity_id'] for member in shown], [alarm])
+                self.assertEqual(engine.room_thermometers.further()[room][0]['until'], None)
+                # Each household is handed the room's further thermometers.
+                self.assertEqual(engine.household.ports.room_thermometer_groups()[room][0]['entity_id'], alarm)
+                since = '2026-01-05T10:00:00+00:00'
+                status, reply = await post('redate_room_group_thermometer', index=0, since=since)
+                self.assertEqual(status, 200, reply)
+                self.assertEqual(reply['room_thermometers'][room]['more'][0]['from'], since)
+                status, reply = await post('remove_room_group_thermometer', index=0)
+                self.assertEqual(status, 200, reply)
+                self.assertNotIn('more', reply['room_thermometers'][room])
+                status, reply = await post('remove_room_group_thermometer', index=0)
+                self.assertEqual(status, 409, reply)
+        self.assertEqual(engine.configuration.options(), before, 'no setting changes')
+        self.assertEqual(engine.configuration.revision, revision)
+        self.assertFalse(self.native_calls, 'Changing an observation never commands a heater')
 
     async def test_category_save_updates_inventory_and_fields_for_a_renamed_meter(self):
         from aiohttp.test_utils import TestClient, TestServer

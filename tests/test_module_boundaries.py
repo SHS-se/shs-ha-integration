@@ -27,7 +27,7 @@ PURE_MODULES = (
     "gateway_wire", "shs_core.entity_views", "shs_core.native_configuration", "shs_wire.entity_modes",
     "shs_wire.protocol", "shs_core.native_records", "shs_core.native_readings", "shs_core.device_power",
     "shs_core.execution_replan", "shs_core.execution_configuration", "shs_core.discovery", "shs_core.configuration_view",
-    "shs_core.gateway_service", "shs_core.runtime_projection", "shs_core.heating_overrides",
+    "shs_core.gateway_service", "shs_core.runtime_projection", "shs_core.heating_overrides", "shs_core.ev_charge_override",
     "shs_core.battery_gateway",
     "shs_core.device_port",
     "shs_core.device_gateway",
@@ -36,10 +36,12 @@ PURE_MODULES = (
     "shs_core.household", "shs_core.household_ports", "shs_core.app_projection", "shs_core.native_commands", "shs_core.controller_inputs", "shs_core.device_ownership", "shs_core.command_journal", "shs_core.command_transport",
     "shs_core.battery_commands", "shs_core.operating_modes", "shs_core.verification",
     "shs_core.home_runtime", "shs_core.home_runtime_checkpoint", "shs_core.energy_ledger", "shs_core.runtime_json",
+    "shs_core.entity_renames",
+    "shs_core.room_humidity",
     "shs_core.battery_supply", "shs_core.battery_mode", "shs_core.home_host", "shs_core.battery_native_adapter",
     "shs_core.controller", "shs_core.battery_live", "shs_core.battery_writer", "shs_core.battery_runtime", "shs_core.battery_conversion",
     "shs_core.presentation", "shs_core.plan_execution", "shs_core.battery_physical", "shs_core.execution_storage", "execution_migration",
-    "shs_core.api_contract", "shs_core.car_plug", "shs_core.durable_record", "shs_core.verification_storage",
+    "shs_core.api_contract", "shs_core.car_plug", "shs_core.car_readiness", "shs_core.durable_record", "shs_core.verification_storage",
     "shs_core.const", "shs_core.replan_listener", "shs_core.connection_health",
     "shs_core.device_controls",
     "shs_core.device_setup",
@@ -57,10 +59,12 @@ PURE_MODULES = (
     "shs_core.optimisation",
     "shs_core.measurements",
     "shs_core.planning", "shs_core.device_observations", "shs_core.room_electrical", "shs_core.device_draw",
-    "shs_core.readings", "shs_core.counter_changes",
+    "shs_core.readings", "shs_core.counter_changes", "shs_core.counter_reading", "shs_core.counter_evidence",
     "shs_core.supplier",
+    "shs_core.electricity_cost",
     "shs_core.tariff",
-    "shs_core.thermal",
+    "shs_core.thermal", "shs_core.heating_history", "shs_core.heating_lineage", "shs_core.probe_evidence",
+    "shs_core.room_thermometers", "shs_core.room_thermometer_group",
 )
 
 # Thin by design: they wire Home Assistant to the modules above.
@@ -72,7 +76,7 @@ HOME_ASSISTANT_MODULES = (
     "configuration", "refresh",
     "recorder_source",
     "diagnostics",
-    "sensor", "number", "button", "heating_entities", "equipment",
+    "sensor", "number", "button", "heating_entities", "ev_override_entities", "equipment",
     "controller_events", "battery_sigen",
 )
 

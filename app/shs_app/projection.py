@@ -18,14 +18,16 @@ def display_plan(plan):
     return result
 
 
-class DisplayPlan:
-    """One read-only projection per immutable plan object, independent of status."""
-    def __init__(self):
+class PlanView:
+    """One read-only projection per immutable plan and its current status facts."""
+    def __init__(self, build):
+        self.build = build
         self.source = None
+        self.facts = ()
         self.value = None
 
-    def get(self, plan):
-        if plan is not self.source:
-            self.value = display_plan(plan)
-            self.source = plan
+    def get(self, plan, *facts):
+        if plan is not self.source or facts != self.facts:
+            value = self.build(plan, *facts)
+            self.source, self.facts, self.value = plan, facts, value
         return self.value

@@ -50,6 +50,13 @@ Heat selected and changes only the setpoint. The hold on missing readings and
 the separation of pending effects from measured draw are unchanged. See
 [live priority across whole runs](run-priority.md).
 
+User requirement, 27 November 2026. Controlling can activate Heat on a reviewed
+Off room thermostat that advertises Heat and Off. The normal house import and
+live priority checks apply before the mode command, even if the planned target
+is below the saved target. Verification models the same operation without a
+device write. Explicit handover restores the captured mode and saved target as
+described in [control continuity](control-continuity.md).
+
 Process events in the order received. Our own locally generated revisions may
 track that order and identify superseded work. Timestamps from devices or other
 sources must not be used to infer event ordering or reject a later received
@@ -188,3 +195,28 @@ accepted plan. Only qualifying blocked work or recovery of previously
 suppressed work may force a replacement. See the
 [admission rules](authoritative-plan-contract.md#mandatory-automatic-trigger)
 and [live capacity thresholds](run-priority.md).
+
+# Vehicle location readiness — 22 November 2026
+
+An optional Vehicle location setting selects a Home Assistant device tracker.
+When configured, arriving `home` restarts the 60-hour readiness clock; any known
+non-home zone freezes its elapsed time. Replans, reports and app/HA restarts do
+not restart that clock. Cable state remains truthful execution telemetry and
+does not control this clock. Neither location nor cable removes future charging.
+Without this setting, the existing cable-based readiness behavior remains.
+Ordered location receipts and their derived clock commit together, shared by
+all planning backends. Missing readings never imply away or a fresh arrival:
+planning continues with an explicitly estimated mature readiness target until
+observations can repair it. Removing the setting returns to cable readiness.
+
+User requirement, 27 November 2026: room planning supplies only when to heat and
+when not to heat, in whole quarters. Native Setpoint equipment receives
+`heating_schedule` with a Boolean `heating` field, never a planner-selected
+numeric target. The controller resolves that state from live ambient temperature
+and the supported native setting grid, strictly crossing a 1 C call margin in
+the requested direction. Unexpressible settings or missing ambient hold settings
+and report the device; they do not fabricate a successful heat request. The
+existing Heat activation, shared import priority, verification and explicit
+handover contracts still apply. Fixed-full-load and duty-cycle room heaters are
+planned at full measured operating power while heating; only inverter ON draw
+may vary with its measured model.

@@ -77,10 +77,13 @@ class ConfigurationEditor:
 
     def entities(self):
         result = []
+        # Told by the gateway for temperature sensors; one that does not say leaves both empty.
+        devices, diagnostic = self.context.get('entity_device_ids') or {}, set(self.context.get('diagnostic_entities') or ())
         for key,state in sorted(self.catalog.states.items()):
             area = self.context['entity_areas'].get(key)
             a = state.attributes
             result.append(dict(entity_id=key,name=a.get('friendly_name') or key,domain=key.split('.')[0],
+                **({'device_id': devices[key]} if key in devices else {}), **({'diagnostic': True} if key in diagnostic else {}),
                 state=state.state[:120],unit=a.get('unit_of_measurement'),last_updated=state.last_updated.isoformat(),
                 device_class=a.get('device_class'),state_class=a.get('state_class'),minimum=a.get('min'),maximum=a.get('max'),options=a.get('options',[]),
                 area_id=area,area_name=self.context['area_names'].get(area)))
@@ -107,6 +110,9 @@ class ConfigurationEditor:
         result.update(self.engine.configuration.status())
         result['backends'] = self.engine.backends.public_status(self.engine.households)
         result['locale'] = {key:self.context['home'][key] for key in ('language','timezone')}
+        household = getattr(self.engine, 'household', None)
+        result['room_thermometers'] = self.engine.room_thermometers.described(self.context['entity_names'], self.context['area_names'],
+            getattr(household, 'room_thermometer_group_status', None))
         return result
 
     def prepare(self, existing, incoming):
@@ -159,6 +165,66 @@ class ConfigurationEditor:
             return await self._set_execution_mode(body)
         if operation == 'save_room_probe':
             return await self._save_room_probe(body)
+        if operation == 'save_room_humidity':
+            return await self._save_room_humidity(body)
+        if operation in ('redate_room_thermometer', 'remove_room_thermometer'):
+            # The room's dated thermometers are a record beside the settings; changing one alters no setting.
+            thermometers = self.engine.room_thermometers
+            try:
+                if type(body.get('index')) is not int or not isinstance(body.get('room_key'), str):
+                    raise ValueError('Choose a thermometer from the room\'s list')
+                if operation == 'redate_room_thermometer':
+                    await thermometers.redate(body['room_key'], body['index'], body.get('since') or None)
+                else:
+                    await thermometers.remove(body['room_key'], body['index'])
+            except (ValueError, TypeError) as error:
+                raise ConfigurationFieldErrors({'room_thermometer': [str(error)]}) from error
+            self.engine.wake_projection.set()
+            return await self.view()
+        if operation in ('add_room_group_thermometer', 'remove_room_group_thermometer', 'redate_room_group_thermometer'):
+            # A room's further thermometers are a record beside the settings too.
+            await self.refresh_catalog()
+            thermometers = self.engine.room_thermometers
+            try:
+                room = body.get('room_key')
+                if not isinstance(room, str) or room not in self.context['area_names']:
+                    raise ValueError('This room is no longer in Home Assistant.')
+                since = body.get('since') if isinstance(body.get('since'), str) and body['since'] else None
+                if operation == 'add_room_group_thermometer':
+                    source = body.get('entity_id')
+                    state = self.catalog.states.get(source) if isinstance(source, str) else None
+                    if (not state or not source.startswith('sensor.') or self.context['entity_areas'].get(source) != room
+                            or state.attributes.get('unit_of_measurement') != '°C'
+                            or state.attributes.get('device_class') != 'temperature'
+                            or state.attributes.get('state_class') != 'measurement'):
+                        raise ValueError('Choose a Celsius temperature sensor in this room with recorder statistics.')
+                    own = (self.engine.configuration.options().get('rooms') or {}).get(room) or {}
+                    if not own.get('temperature_entity_id'):
+                        raise ValueError('Choose the room\'s temperature probe first.')
+                    if own['temperature_entity_id'] == source:
+                        raise ValueError('That sensor is already the room\'s temperature probe.')
+                    # A second reading from the probe's own device fails with the probe, and a
+                    # device's internal temperature is not the room's.
+                    devices = self.context.get('entity_device_ids') or {}
+                    if devices.get(source) and devices.get(source) == devices.get(own['temperature_entity_id']):
+                        raise ValueError('That sensor is part of the same device as the room\'s probe, so it cannot check it. Choose a sensor on another device.')
+                    if source in (self.context.get('diagnostic_entities') or ()):
+                        raise ValueError('That is a device\'s own internal temperature, not the room\'s. Choose a sensor that measures the room.')
+                    await thermometers.add_further(room, source, since)
+                elif type(body.get('index')) is not int:
+                    raise ValueError('Choose a thermometer from the room\'s list')
+                elif operation == 'remove_room_group_thermometer':
+                    await thermometers.remove_further(room, body['index'])
+                else:
+                    await thermometers.redate_further(room, body['index'], since)
+            except (ValueError, TypeError) as error:
+                raise ConfigurationFieldErrors({'room_group_thermometer': [str(error)]}) from error
+            self.engine.wake_projection.set()
+            return await self.view()
+        if operation == 'save_room_connections':
+            await self.refresh_catalog()
+            await self.engine.room_connections.save(body, self.context['area_names'])
+            return await self.view()
         if operation == 'save_device':
             return await self._save_device(body)
         await self.refresh_catalog()
@@ -191,19 +257,56 @@ class ConfigurationEditor:
                     or state.attributes.get('device_class') != 'temperature'
                     or state.attributes.get('state_class') != 'measurement'):
                 raise ConfigurationFieldErrors({'temperature_entity_id': ['Choose a Celsius temperature sensor in this room with recorder statistics.']})
+            if source in (self.context.get('diagnostic_entities') or ()):
+                raise ConfigurationFieldErrors({'temperature_entity_id': ['That is a device\'s own internal temperature, not the room\'s. Choose a sensor that measures the room.']})
 
-        def set_probe(existing):
+        async def set_probe(existing):
             if any(mapping.get(c.ROOM_AREA_FIELD) == room for mapping in existing.get(c.OPT_DEVICE_CONTROL_MAPPINGS, {}).values()):
                 raise ConfigurationFieldErrors({'temperature_entity_id': ['Edit this room probe through its device settings.']})
             rooms = dict(existing.get('rooms', {}))
+            # The room's other settings, such as its humidity sensor, are kept.
+            kept = {key: value for key, value in (rooms.get(room) or {}).items() if key != 'temperature_entity_id'}
             if source:
-                rooms[room] = {'temperature_entity_id': source}
+                rooms[room] = {**kept, 'temperature_entity_id': source}
+            elif kept:
+                rooms[room] = kept
             else:
                 rooms.pop(room, None)
             return {**existing, 'rooms': rooms}
 
         await self.engine.configuration.commit(body['expected_revision'], set_probe, body['request_id'],
-            intent={'room_key': room, 'temperature_entity_id': source})
+            intent={'room_key': room, 'temperature_entity_id': source,
+                    **({'since': body['since']} if isinstance(body.get('since'), str) and body['since'] else {})})
+        self.engine.wake_projection.set()
+        return await self.view()
+
+    async def _save_room_humidity(self, body):
+        """A room's humidity sensor, kept with the room's settings. Optional; an empty choice removes it."""
+        await self.refresh_catalog()
+        room, source = body.get('room_key'), body.get('humidity_entity_id') or None
+        if not isinstance(room, str) or room not in self.context['area_names']:
+            raise ConfigurationFieldErrors({'humidity_entity_id': ['This room is no longer in Home Assistant.']})
+        if source is not None:
+            state = self.catalog.states.get(source) if isinstance(source, str) else None
+            if (not state or not source.startswith('sensor.') or self.context['entity_areas'].get(source) != room
+                    or state.attributes.get('unit_of_measurement') != '%'
+                    or state.attributes.get('device_class') != 'humidity'
+                    or state.attributes.get('state_class') != 'measurement'):
+                raise ConfigurationFieldErrors({'humidity_entity_id': ['Choose a humidity sensor in this room, in %, with recorder statistics.']})
+
+        async def set_humidity(existing):
+            rooms = dict(existing.get('rooms', {}))
+            kept = {key: value for key, value in (rooms.get(room) or {}).items() if key != 'humidity_entity_id'}
+            if source:
+                rooms[room] = {**kept, 'humidity_entity_id': source}
+            elif kept:
+                rooms[room] = kept
+            else:
+                rooms.pop(room, None)
+            return {**existing, 'rooms': rooms}
+
+        await self.engine.configuration.commit(body['expected_revision'], set_humidity, body['request_id'],
+            intent={'room_key': room, 'humidity_entity_id': source})
         self.engine.wake_projection.set()
         return await self.view()
 

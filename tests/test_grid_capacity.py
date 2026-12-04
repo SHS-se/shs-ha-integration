@@ -12,7 +12,7 @@ import test_battery_gateway as battery
 from shs_core.grid_capacity import (required_import, import_limit, empty_capacity,
     prepare_capacity, finish_capacity, observe_capacity, capacity_bound, dispatch_capacity, commanded_controls,
     capacity_key, canonicalize_capacity)
-from shs_core.command_journal import Command, NativeAction
+from shs_core.command_journal import Command, NativeAction, OffTemperature
 from shs_core.device_draw import DeviceDraw, DrawBinding
 from shs_core.device_operations import ControlDeadlineError, ControlObservationError, DeviceOperations, checked_state
 from shs_core.device_gateway import DeviceIntent, DeviceGateway
@@ -49,6 +49,36 @@ class LiveImportTests(unittest.IsolatedAsyncioTestCase):
         self.rows[entity]['state'] = 'off'
         self.assertFalse(self.source.lowers_heating_target(entity, 19))
 
+    async def test_room_heat_reserves_full_start_and_off_handover_survives_receipt_worker(self):
+        self.configure_ev()
+        owner, entity = 'device:room', 'climate.room'
+        self.mapped_load('room', entity, 'off', 2400, 'controlling')
+        self.rows[entity]['attributes'].update(min_temp=5, max_temp=35, temperature=29, hvac_modes=['off', 'heat'])
+        self.rows['sensor.house']['state'] = '9000'
+        self.service.import_limit_w = 10000
+        self.assertEqual(self.source.describe_import(owner, entity, 'heat')['possible_w'], 2400)
+        with self.assertRaisesRegex(ControlDeadlineError, 'house import capacity'):
+            await self.native('denied-start', owner, entity, 'set_hvac_mode', 'heat')
+        self.assertFalse(self.calls)
+        self.rows['sensor.house']['state'] = '5000'
+        await self.native('start', owner, entity, 'set_hvac_mode', 'heat')
+        self.assertEqual(self.calls[-1], ('climate', 'set_hvac_mode', {'entity_id': entity, 'hvac_mode': 'heat'}))
+        self.rows[entity]['state'] = 'heat'
+        self.rows['sensor.house']['state'] = '12000'
+        self.assertTrue(self.source.lowers_heating_target(entity, 21))
+        await self.native('lower', owner, entity, 'set_temperature', 21)
+        await self.native('release-off', owner, entity, 'set_hvac_mode', 'off')
+        self.rows[entity].update(state='off')
+        self.rows[entity]['attributes']['temperature'] = 21
+        executor = self.physical.native_executor
+        dormant = Command('release-target', 'controller', owner, 'handover', OffTemperature(entity, 'set_temperature', 29))
+        await executor.execute(dormant, authorize=lambda:None, timeout=1)
+        self.assertEqual(self.calls[-1], ('climate', 'set_temperature',
+                         {'entity_id': entity, 'temperature': 29, 'hvac_mode': 'off'}))
+        count = len(self.calls)
+        await executor.execute(dormant, authorize=lambda:None, timeout=1)
+        self.assertEqual(len(self.calls), count)
+
     def configure_ev(self):
         options = self.source.configuration.options()
         options.update(ev_charge_switch_entity='switch.ev', device_control_mappings={
@@ -69,6 +99,28 @@ class LiveImportTests(unittest.IsolatedAsyncioTestCase):
         executor.capacity = self.source
         executor.transport.journal.capacity = self.source
         executor.read_state = lambda entity:SimpleNamespace(**self.rows[entity])
+
+    async def test_the_cars_charge_limit_adds_no_import_even_when_the_house_is_full(self):
+        # docs/ev-charge-override.md: the override may raise and restore the
+        # car's own charge limit, which draws nothing.
+        self.configure_ev()
+        options = self.source.options()
+        options['ev_target_soc_entity'] = 'number.limit'
+        self.source.configuration.options = lambda:deepcopy(options)
+        self.rows['number.limit'] = {'state':'80', 'attributes':{'unit_of_measurement':'%', 'min':50, 'max':100, 'step':1}}
+        self.rows['switch.ev']['state'] = 'on'
+        self.rows['sensor.house']['state'] = '19000'
+        self.assertIsNone(self.source.describe_import('ev', 'number.limit', 90))
+        self.source.check_command(Command('limit', 'controller', 'ev', 'plan',
+                                          NativeAction('number.limit', 'set_value', 90)))
+
+    async def test_a_stopped_car_reporting_its_last_current_above_the_new_maximum_is_not_a_fault(self):
+        # 20 November 2026: after a charge at 16 A the Tesla lowered its
+        # allowed maximum to 5 A and still reported 16 A; the charger faulted.
+        self.configure_ev()
+        self.rows['number.ev'] = {'state':'16', 'attributes':{'unit_of_measurement':'A', 'min':0, 'max':5, 'step':1}}
+        effect = self.source.describe_import('ev', 'switch.ev', 'on')
+        self.assertEqual(effect['controls']['number.ev'], 16.0)
 
     async def test_car_cannot_start_when_house_load_leaves_insufficient_capacity(self):
         self.configure_ev()
@@ -608,6 +660,20 @@ class LiveImportTests(unittest.IsolatedAsyncioTestCase):
         self.source.capacity.setdefault('coordination', {}).setdefault('intents', {})['device:room'] = value
         self.service.authorize_device = Mock()
 
+    async def test_boolean_room_heat_participates_in_shared_live_priority(self):
+        self.scheduled_room(temperature=19.5, action='idle', measured_w=0)
+        self.source.report = self.rows.get
+        value = self.source.capacity['coordination']['intents']['device:room']
+        value['parameters']['commands']['room'] = {'type':'heating_schedule', 'heating':True}
+        candidate = self.source._heat_candidate('device:room', value, self.source.options(), self.now_ms())
+        self.assertIsNotNone(candidate)
+        candidates = self.source.heat_candidates(self.now_ms())
+        self.assertEqual(len(candidates), 1)
+        self.assertEqual(candidates[0]['owner'], 'device:room')
+        self.assertGreater(candidates[0]['want_w'], 0)
+        value['parameters']['commands']['room']['heating'] = False
+        self.assertEqual(self.source.heat_candidates(self.now_ms()), [])
+
     @staticmethod
     def now_ms():
         return int(datetime.now(timezone.utc).timestamp() * 1000)
@@ -616,6 +682,56 @@ class LiveImportTests(unittest.IsolatedAsyncioTestCase):
         now = self.now_ms()
         return {'kind':'charge', 'id':'plan:ev',
                 'windows':[[now-QUARTER, now+int(hours*3_600_000), planned_w, maximum_w, spare_w]]}
+
+    def charge_override(self, *, slack_h, current=10, started_at=None):
+        """A manual charge override as execute_ev last sized it (docs/ev-charge-override.md)."""
+        from shs_core.ev_charge_override import EvChargeOverride, URGENT_SLACK_H
+        store = EvChargeOverride(SimpleNamespace(), lambda: None)
+        started_at = started_at or datetime.now(timezone.utc).isoformat()
+        store.value['active'] = dict(target_soc=90, deadline=None, started_at=started_at,
+                                     saved_limit=None, raised_limit=None)
+        store.live = dict(current_a=current, slack_h=slack_h, urgent=slack_h <= URGENT_SLACK_H,
+                          started_at=started_at)
+        self.service.ev_override = store
+        return store
+
+    async def test_an_override_needing_full_power_comes_before_scheduled_heat(self):
+        from shs_core.ev_charge_override import URGENT_SLACK_H
+        # Without the override this car would yield one step to the room.
+        self.executable_ev(self.car_run(hours=2, spare_w=4000))
+        self.scheduled_room(temperature=19.1)
+        self.charge_override(slack_h=URGENT_SLACK_H)
+        self.assertTrue(self.source.scheduled_heat_shed('device:room'), 'The heater yields to the car')
+        self.assertEqual(await self.source.limit_ev_current('number.ev', 'switch.ev', 10, 5), 10)
+
+    async def test_a_long_override_slows_down_before_cutting_heat(self):
+        self.executable_ev(self.car_run(hours=2, spare_w=4000))
+        self.scheduled_room(temperature=19.1)
+        self.charge_override(slack_h=7.0)
+        self.assertFalse(self.source.scheduled_heat_shed('device:room'))
+        self.assertEqual(await self.source.limit_ev_current('number.ev', 'switch.ev', 10, 5), 9,
+                         'The car takes the step down and catches up later')
+
+    async def test_an_override_counts_even_when_the_plan_has_no_charging_now(self):
+        from shs_core.ev_charge_override import URGENT_SLACK_H
+        ev = self.executable_ev(self.car_run(hours=2))
+        ev['parameters']['current_a'] = 0
+        now = self.now_ms()
+        self.assertIsNone(self.source.ev_candidate(now))
+        self.charge_override(slack_h=URGENT_SLACK_H, current=16)
+        candidate = self.source.ev_candidate(now)
+        self.assertEqual(candidate['want_w'], 16 * 690)
+        self.assertEqual(candidate['slack_h'], URGENT_SLACK_H)
+
+    async def test_an_urgent_override_claims_its_share_before_the_car_starts(self):
+        from shs_core.ev_charge_override import URGENT_SLACK_H
+        self.executable_ev(self.car_run(hours=2))
+        self.rows['switch.ev']['state'] = 'off'
+        now = self.now_ms()
+        self.charge_override(slack_h=5.0)
+        self.assertIsNone(self.source.ev_candidate(now), 'A patient override waits for capacity')
+        self.charge_override(slack_h=URGENT_SLACK_H)
+        self.assertIsNotNone(self.source.ev_candidate(now))
 
     async def test_waiting_pool_start_reclaims_optional_ev_current(self):
         ev = self.executable_ev(self.car_run(hours=2, planned_w=3450))
@@ -739,6 +855,10 @@ class LiveImportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.source.limit_ev_current('number.ev', 'switch.ev', 10, 5), 9)
         condition = self.source.priority_condition('ev', {'requested_current_a':9})
         self.assertEqual(condition, {'status':'capacity_limited', 'cause':'house_import_capacity', 'maximum_current_a':9})
+        # A manual charge override is app only: its limits never ask the planner to move work.
+        self.charge_override(slack_h=-1000.0)
+        self.assertIsNone(self.source.priority_condition('ev', {'requested_current_a':9}))
+        self.service.ev_override = None
         from shs_core import execution_replan
         journal = {}
         slot = {'start':datetime.now(timezone.utc).isoformat(), 'ev_target_current_a':10}
@@ -812,6 +932,156 @@ class LiveImportTests(unittest.IsolatedAsyncioTestCase):
         capacity = await self.source.request('battery_capacity', {'charge_run':{'run':run, 'want_w':want}})
         self.assertGreater(capacity['external_import_w'], 15000 - want, 'The battery absorbs the reduction')
         self.assertEqual(await self.source.limit_ev_current('number.ev', 'switch.ev', 10, 5), 10)
+
+    async def waiting_car_beside_charging_battery(self, car_run):
+        """20 November 2026, 05:24: a 5 A start beside 2.5 kW of commanded battery charge near the limit."""
+        ev = self.executable_ev(car_run)
+        ev['parameters']['current_a'] = 5
+        self.rows['switch.ev']['state'] = 'off'
+        self.rows['number.ev']['state'] = '5'
+        self.rows['sensor.ev']['state'] = '0'
+        self.charging_battery(measured_w=2530, soc='54')
+        self.rows['sensor.house']['state'] = '10000'
+        self.rows['sensor.grid']['state'] = '12600'
+        await self.source.request('battery_capacity', {'charge_run':{
+            'run':self.battery_run(minutes=12, target_wh=10600), 'want_w':self.conversion.grid_charge.input(8800)}})
+
+    async def evaluations_following_the_switch(self, count=6):
+        """Each evaluation's decision, with the charger switch following it as the command would."""
+        decisions = []
+        for _ in range(count):
+            current = await self.source.limit_ev_current('number.ev', 'switch.ev', 5, 5)
+            decisions.append((self.rows['switch.ev']['state'], current))
+            self.rows['switch.ev']['state'] = 'on' if current else 'off'
+        return decisions
+
+    async def test_car_does_not_start_on_charge_a_more_pressing_battery_keeps(self):
+        # The start counted on the battery releasing its charge, but live
+        # priority kept the battery, whose window was closing, and gave the
+        # running car nothing. The charger was switched on and off every few
+        # seconds. The start now follows the share the running car would keep.
+        await self.waiting_car_beside_charging_battery(self.car_run(hours=4, planned_w=3450, spare_w=4000))
+        self.assertEqual(await self.evaluations_following_the_switch(), [('off', 0)] * 6)
+        self.assertLess(self.source.priority_last['slack_h']['battery'], self.source.priority_last['slack_h']['ev'])
+        self.rows['switch.ev']['state'] = 'on'
+        self.assertEqual(await self.source.limit_ev_current('number.ev', 'switch.ev', 5, 5), 0,
+                         'The running decision is the one the start was checked against')
+
+    async def test_more_pressing_car_starts_on_released_battery_charge_and_keeps_running(self):
+        await self.waiting_car_beside_charging_battery(self.car_run(hours=2, planned_w=3450))
+        self.assertEqual(await self.evaluations_following_the_switch(), [('off', 5)] + [('on', 5)] * 5)
+        self.assertLess(self.source.priority_last['granted']['battery'], 2530, 'The battery yields to the car')
+
+    # 20 November 2026, 06:05: the car's current hunted between 10 and 13 A.
+    # The 5 s grid meter moved before the car's meter (25-60 s) and Tessie's
+    # readback (about 40 s), and the lagging readback was rewritten every poll.
+
+    def car_charging_at_12_of_14(self):
+        self.executable_ev(self.car_run(hours=.5, planned_w=9660))['parameters']['current_a'] = 14
+        self.rows['number.ev']['state'] = '12'
+        self.rows['sensor.ev']['state'] = '8280'
+        self.receipts = {}
+
+    def car_reports(self, **states):
+        """Readings arriving after dispatch, settled as the gateway journal does."""
+        ordinal = max([self.source.capacity['revision'] + 100, *self.receipts.values()]) + 1
+        for key, state in states.items():
+            entity = {'readback':'number.ev', 'meter':'sensor.ev'}[key]
+            self.rows[entity]['state'] = state
+            self.receipts[entity] = ordinal
+            ordinal += 1
+        observe_capacity(self.source.capacity, ordinal,
+                         lambda entity:(self.receipts.get(entity, 0), self.rows.get(entity)))
+
+    async def car_current(self):
+        return await self.source.limit_ev_current('number.ev', 'switch.ev', 14, 5)
+
+    async def test_car_current_is_not_raised_again_while_its_reduction_lands(self):
+        self.car_charging_at_12_of_14()
+        self.rows['sensor.house']['state'] = self.rows['sensor.grid']['state'] = '15560'
+        self.assertEqual(await self.car_current(), 11, 'An overload is relieved at once')
+        await self.native('lower', 'ev', 'number.ev', 'set_value', 11.0)
+        # The car applies it: the grid meter falls 690 W, and the house load
+        # with it, but the car's meter and readback still show 12 A.
+        self.rows['sensor.house']['state'] = self.rows['sensor.grid']['state'] = '13600'
+        self.assertEqual(await self.car_current(), 11, 'Previously raised to 14 A on the stale car meter')
+        self.assertEqual(self.source.ev_spare_current('number.ev', 'switch.ev', 11, 16, 15000), 11,
+                         'No boost while the change lands')
+        self.rows['sensor.house']['state'] = self.rows['sensor.grid']['state'] = '15700'
+        self.assertEqual(await self.car_current(), 10, 'A further overload still reduces it')
+        self.rows['sensor.house']['state'] = self.rows['sensor.grid']['state'] = '13600'
+        self.car_reports(readback='11')
+        self.assertEqual(await self.car_current(), 11, 'Acknowledged, but the meter has not reported since')
+        self.car_reports(meter='7590')
+        self.assertIsNone(self.source.ev_change_in_flight('ev@number.ev,switch.ev'))
+        self.assertEqual(await self.car_current(), 13, 'Settled: capacity measurably free is used again')
+
+    async def test_car_increase_is_not_taken_back_by_its_own_ramp(self):
+        self.car_charging_at_12_of_14()
+        self.rows['sensor.house']['state'] = self.rows['sensor.grid']['state'] = '13600'
+        self.assertEqual(await self.car_current(), 14)
+        await self.native('raise', 'ev', 'number.ev', 'set_value', 14.0)
+        # The grid meter shows the car ramping before its own meter does.
+        self.rows['sensor.house']['state'] = self.rows['sensor.grid']['state'] = '14980'
+        self.assertEqual(await self.car_current(), 14, 'Its own ramp is not new house load')
+        self.rows['sensor.house']['state'] = self.rows['sensor.grid']['state'] = '15800'
+        self.assertEqual(await self.car_current(), 12, 'Load beyond its own ramp still reduces it')
+
+    async def test_the_hold_ends_once_the_meter_shows_the_sent_current(self):
+        # 20 November 2026: each minute's resend of the same 5 A restarted the
+        # hold, pinning the car at 5 A with capacity for far more.
+        from datetime import datetime, timedelta, timezone
+        self.car_charging_at_12_of_14()
+        await self.native('lower', 'ev', 'number.ev', 'set_value', 10.0)
+        identity = 'ev@number.ev,switch.ev'
+        self.assertIsNotNone(self.source.ev_change_in_flight(identity))
+        self.rows['sensor.ev']['state'] = '4000'  # still ramping down
+        self.rows['sensor.ev']['last_reported'] = (datetime.now(timezone.utc) + timedelta(seconds=5)).isoformat()
+        self.assertIsNotNone(self.source.ev_change_in_flight(identity))
+        self.rows['sensor.ev']['state'] = '6900'  # 10 A drawn
+        self.assertIsNone(self.source.ev_change_in_flight(identity), 'confirmed by the car drawing it')
+
+    async def test_a_steady_new_current_is_not_held_beyond_two_minutes(self):
+        # 20 November 2026: the Easee meter reports only when its reading
+        # changes, so a steady 5 A never settled and the car stayed at 5 A.
+        from shs_core.run_priority import EV_HOLD_MS
+        self.car_charging_at_12_of_14()
+        await self.native('lower', 'ev', 'number.ev', 'set_value', 10.0)
+        identity = 'ev@number.ev,switch.ev'
+        effect = self.source.ev_change_in_flight(identity)
+        self.assertIsNotNone(effect)
+        effect['dispatched_ms'] -= EV_HOLD_MS
+        self.assertIsNone(self.source.ev_change_in_flight(identity), 'its measured draw decides again')
+
+    async def test_lagging_readback_is_not_rewritten_until_acknowledged_or_the_response_window(self):
+        from shs_core.run_priority import RESPONSE_MS
+        self.car_charging_at_12_of_14()
+        await self.native('lower', 'ev', 'number.ev', 'set_value', 10.0)
+        executor = self.physical.native_executor
+        self.car_reports(readback='12')
+        self.assertTrue(executor.command_in_flight('number.ev', 10.0), 'Tessie still reports 12 A from before the write')
+        self.assertFalse(executor.command_in_flight('number.ev', 11.0), 'A different setting is a new command')
+        self.assertFalse(executor.command_in_flight('switch.ev', 'on'))
+        self.car_reports(readback='10')
+        self.car_reports(readback='12')
+        self.assertFalse(executor.command_in_flight('number.ev', 10.0), 'After acknowledgement 12 A is a change to switch back')
+
+        await self.native('again', 'ev', 'number.ev', 'set_value', 9.0)
+        effect = self.source.ev_change_in_flight('ev@number.ev,switch.ev')
+        self.assertTrue(executor.command_in_flight('number.ev', 9.0))
+        effect['dispatched_ms'] -= RESPONSE_MS
+        self.assertFalse(executor.command_in_flight('number.ev', 9.0), 'Unanswered after 60 s, it is asked again')
+
+    async def test_priority_granted_increase_is_admitted_beside_a_shared_heater(self):
+        # Priority funded 13 A from measured capacity; the final check also
+        # reserved the room's full peak and refused it, while reductions passed.
+        self.executable_ev(self.car_run(hours=.5))['parameters']['current_a'] = 14
+        self.scheduled_room(temperature=21.5)
+        self.rows['sensor.house']['state'] = self.rows['sensor.grid']['state'] = '12500'
+        self.assertEqual(await self.car_current(), 13)
+        self.assertTrue(self.source.external_ready('ev', entity='number.ev', value=13.0, require_battery_release=False))
+        with self.assertRaisesRegex(ControlDeadlineError, 'house import capacity'):
+            self.source.external_ready('ev', entity='number.ev', value=15.0, require_battery_release=False)
 
     async def test_restored_power_needs_measurably_free_capacity(self):
         # The room outranks the car, but the car's reduction is still in

@@ -25,9 +25,11 @@ needs it stays incomplete.
 A counter can also stall: the source keeps its last reading while the link to
 the equipment is down, then catches up in one step. Nothing in the counter
 contradicts itself, so the stored readings cannot show it. What can is the
-equipment: a period's energy above what it can draw at its greatest recorded
-power is not that period's own. ``retract_catch_ups`` leaves such a sample
-out, together with the run of zero samples before it. The total across the
+equipment: a flat counter followed by energy above its greatest recorded
+power suggests a catch-up. ``retract_catch_ups`` leaves that sample out,
+together with the run of zero samples before it. A continuously advancing
+counter can cross the power envelope because its reporting buckets are uneven;
+a power peak alone does not disprove its energy. The total across the
 stall was really used; when, nobody measured, and a zero from a counter that
 did not move is not a measurement of zero.
 
@@ -59,6 +61,17 @@ def _number(value: Any) -> float | None:
     return float(value) if isfinite(value) else None
 
 
+class CounterIntervals(dict[str, list[tuple[datetime, float]]]):
+    """Measured intervals plus explicit cleaner withdrawals, never read failures.
+
+    Existing readers consume the mapping unchanged. Learning capture can also
+    retract an earlier observation when later counter evidence disproves it.
+    """
+    def __init__(self):
+        super().__init__()
+        self.invalidated: dict[str, set[datetime]] = {}
+
+
 @dataclass
 class CounterRow:
     """One Recorder statistics row of a counter, judged against its neighbour."""
@@ -71,6 +84,7 @@ class CounterRow:
     # "suspect": Recorder synthesised it; the readings decide.
     # "unknown": the change is not this period's energy.
     verdict: str = "trusted"
+    invalidated: bool = False
 
 
 def _consistent(change: float, before: float, after: float) -> bool:
@@ -108,18 +122,21 @@ def judge_counter_rows(
         if previous.end != row.start:
             # Recorder skipped a period, so this change covers that time too.
             row.verdict = "unknown"
+            row.invalidated = True
             continue
         if row.state is None or previous.state is None:
             continue
         row.previous_state = previous.state
         if not _consistent(row.change, previous.state, row.state):
             row.verdict = "suspect"
+            row.invalidated = True
             if row.state < previous.state - MAX_NEGATIVE_CHANGE_KWH:
                 fell_from = max(previous.state, fell_from if fell_from is not None else previous.state)
                 _retract_excursion(judged, index, row.state)
             continue
         if fell_from is not None and previous.state < fell_from <= row.state:
             row.verdict = "unknown"
+            row.invalidated = True
             fell_from = None
     return judged
 
@@ -135,6 +152,7 @@ def _retract_excursion(judged: list[CounterRow], fall: int, level: float) -> Non
         if row.previous_state <= level + MAX_NEGATIVE_CHANGE_KWH:
             for excursion in judged[index:fall]:
                 excursion.verdict = "unknown"
+                excursion.invalidated = True
             return
 
 
@@ -195,7 +213,7 @@ def settled_energy(row: CounterRow, readings: list[tuple[datetime, float]]) -> f
 def retract_catch_ups(
     samples: list[tuple[datetime, float]], limit_kwh: float, period_seconds: float,
 ) -> tuple[list[tuple[datetime, float]], list[tuple[datetime, datetime, float]], datetime | None]:
-    """Leave out each sample above ``limit_kwh`` and the zero samples it caught up for.
+    """Leave out catch-ups after a flat counter or a gap, preserving continuous reports.
 
     ``samples`` are one counter's trusted ``(start, kWh)`` samples in time
     order; ``limit_kwh`` is what the equipment can use in one period at its
@@ -216,6 +234,11 @@ def retract_catch_ups(
         while first > 0 and samples[first - 1][1] == 0 and first - 1 not in dropped \
                 and (samples[first][0] - samples[first - 1][0]).total_seconds() == period_seconds:
             first -= 1
+        # A sampled power maximum is not an energy validity limit. Require
+        # a flat counter or a missing interval before inferring a catch-up.
+        gap_before = index > 0 and (start - samples[index - 1][0]).total_seconds() > period_seconds
+        if first == index and not gap_before:
+            continue
         dropped.update(range(first, index + 1))
         stalls.append((samples[first][0], start, energy))
         if first == 0:

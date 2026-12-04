@@ -1,6 +1,5 @@
 """Private app-owned records using the imported Home Assistant Store envelopes."""
 import asyncio
-from copy import deepcopy
 import json
 import logging
 import os
@@ -40,7 +39,8 @@ class RecordStore:
         envelope = self._read()
         if envelope is None:
             envelope = {'version': 1, 'minor_version': 1, 'key': self.path.name}
-        content = encoded({**envelope, 'data': data}).encode()
+        metadata = encoded({key:value for key,value in envelope.items() if key != 'data'}).encode()
+        content = metadata[:-1] + b',"data":' + data + b'}'
         descriptor, name = tempfile.mkstemp(prefix='.'+self.path.name+'.', dir=self.path.parent)
         # Interrupted writes are retained as evidence; they never replace a record
         # until serialization and the file fsync have both succeeded.
@@ -89,6 +89,9 @@ class RecordStore:
     async def _save(self, data):
         if self.failure:
             raise self.failure
-        snapshot = deepcopy(data)
+        # Capture private immutable bytes before yielding to a caller that can
+        # change its draft. Avoid walking the whole graph once just to copy it
+        # and a second time to serialize it in the worker.
+        snapshot = encoded(data).encode()
         async with self.lock:
             await settled(self.executor, self._write, snapshot)

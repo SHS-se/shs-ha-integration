@@ -37,16 +37,21 @@ from .physical_ports import RemoteDevices, RemoteBattery
 from .records import RecordStore
 from shs_core.connection_health import RetryBackoff
 from shs_core.api import ShsConnectionError
-from .projection import DisplayPlan
+from .projection import display_plan, PlanView
 from .sources import ObservationMirror, RemoteHistory
 from .upgrades import open_runtime_schema
 from .configuration import Configuration
+from .room_thermometers import RoomThermometers, room_probes
+from .entity_identities import EntityIdentities
+from shs_core import entity_renames
 from .backends import Backends, BackendChanged, BackendSetupError, URLS
 from shs_core.operating_modes import transfer_admissions
 from shs_core.api_contract import validate_server_contract
 from shs_core.optimisation import validate_plan_contract
 from .indexed_storage import IndexedStorage
 from .configuration_editor import ConfigurationEditor
+from .room_connections import RoomConnections
+from .heating_history_drain import HeatingHistoryDrain
 from .entities import project_entities
 from shs_core.native_configuration import native_options
 from shs_core.source_admission import source_bindings, pool_paused
@@ -64,7 +69,8 @@ def critical_runtime_error(error):
 
 LOGGER = logging.getLogger(__name__)
 PERIODIC_PROFILES = {'battery_inputs':'battery_inputs',
-                     'async_request_refresh':'cloud_refresh','async_replan_poll':'plan_exchange'}
+                     'async_request_refresh':'cloud_refresh','async_replan_poll':'plan_exchange',
+                     'plan_exchange':'plan_exchange'}
 
 
 def encode(value):
@@ -122,14 +128,19 @@ class AppEngine:
         self.mirror = ObservationMirror()
         self.repairs = {}
         self.cached = {}
-        self.display_plan = DisplayPlan()
+        self.display_plan = PlanView(display_plan)
         self.started = False
         self.consume_lock = asyncio.Lock()
         self.configuration = None
+        self.room_thermometers = None
+        self.entity_identities = None
+        # The context and lost entities last asked about, so a deleted entity is asked about once per context.
+        self.rename_checked = None
         self.editor = ConfigurationEditor(self)
         self.record_stores = []
         self.backends = None
         self.households = {}
+        self.history_drains = {}
         self.restart_requested = asyncio.Event()
 
     def spawn(self, work, name='shs_app_work'):
@@ -211,10 +222,18 @@ class AppEngine:
                 return await self.gateway.call('source', {'operation':'configure', 'body':body}, cancel_commands=True)
             return await history.source('configure',body)
 
+        self.room_thermometers = RoomThermometers(RecordStore(self.root/'room_thermometers.json'),
+            registry_ids=lambda:(self.mirror.context or {}).get('entity_registry_ids', {}))
+        self.record_stores.append(self.room_thermometers.store)
         self.configuration = Configuration(self.root,self.identity,install_configuration,project=self.native_configuration,
-                                           on_applied=self.configuration_applied)
+                                           on_applied=self.configuration_applied,on_commit=self.room_thermometers.settings_saved)
+        self.room_connections = RoomConnections(self)
         await self.configuration.load(dict(snapshot['configuration']['configuration_authority'],
             options=snapshot['configuration']['options']),lambda:history.source('credentials',{}))
+        await self.room_thermometers.load(self.configuration.options())
+        self.entity_identities = EntityIdentities(RecordStore(self.root/'entity_identities.json'))
+        self.record_stores.append(self.entity_identities.store)
+        await self.entity_identities.load()
         self.backends = Backends(self.root, self.identity)
         await self.backends.load(self.configuration.credentials())
         self.environment = self.backends.controlling
@@ -236,6 +255,13 @@ class AppEngine:
         for environment, cloud_credentials in self.backends.data['credentials'].items():
             authority = environment == self.environment
             cloud_ports = ports if authority else replace(ports, admit=refuse_admission, repair=lambda *_args:None)
+            # Each backend is given the rooms' dated thermometers only once it has shown that it reads them.
+            cloud_ports = replace(cloud_ports,
+                room_thermometers=lambda environment=environment:self.room_thermometers.current_for(environment),
+                room_thermometer_support=lambda supported,environment=environment:
+                    self.room_thermometers.note_support(environment,supported,self.spawn),
+                # The wire does not change for a room's further thermometers, so every backend is given them.
+                room_thermometer_groups=self.room_thermometers.further)
             client = ShsApiClient(self.http,cloud_credentials[CONF_BASE_URL],cloud_credentials[CONF_DEVICE_TOKEN],
                 app_version=(self.paired_release or {}).get('app_version'))
             household = Household(cloud_ports,client,
@@ -244,6 +270,10 @@ class AppEngine:
                 connection_store=record(f'cloud.{environment}.connections.'),
                 control_authority=authority)
             self.households[environment] = household
+            self.history_drains[environment] = HeatingHistoryDrain(household,
+                lambda:self.configuration.revision,
+                lambda error, environment=environment:self.operation_error(
+                    "heating_history:"+environment,error,stage="heating_inputs"), critical_runtime_error)
             await household.async_restore_plan()
             household.connection_health.verified("projection")
         h = self.household = self.households[self.environment]
@@ -475,6 +505,8 @@ class AppEngine:
         return {**native_options(resolved),'_observed_entities':sorted(configured_entity_ids(resolved))}
 
     def configuration_applied(self):
+        for drain in self.history_drains.values():
+            drain.wake.set()
         if self.started:
             self.scheduler.request('configuration_applied')
 
@@ -484,8 +516,85 @@ class AppEngine:
         except ConfigurationPending:
             self.scheduler.request('configuration_update')
 
+    async def follow_entity_renames(self):
+        """Rewrite the settings for entities renamed in Home Assistant. Never stops a projection.
+
+        A device's meter is its key in the settings and on the website, so its
+        rename is not followed; a notice names the device instead.
+        """
+        if self.entity_identities is None or self.configuration is None or not self.mirror.context:
+            return
+        checked = None
+        try:
+            context = self.mirror.context
+            options = self.configuration.options()
+            configured = configured_entity_ids(options)
+            known = await self.entity_identities.remember(configured, context.get('entity_registry_ids') or {})
+            lost = entity_renames.lost(known, configured, context.get('entity_ids') or ())
+            checked = (tuple(sorted(lost.items())), id(context))
+            if not lost or checked == self.rename_checked:
+                if not lost:
+                    self.note_renamed_meters({}, {})
+                return
+            current = await self.gateway.call('source', {'operation': 'entity_names',
+                                                         'body': {'registry_ids': sorted(set(lost.values()))}})
+            self.rename_checked = checked
+            keys = entity_renames.device_keys(options)
+            names = entity_renames.renames(lost, current)
+            self.note_renamed_meters({old: new for old, new in names.items() if old in keys}, context.get('entity_names') or {})
+            names = {old: new for old, new in names.items() if old not in keys}
+            if names:
+                rewritten = entity_renames.renamed(options, names)
+                if rewritten != options:
+                    await self.configuration.commit(self.configuration.revision, rewritten, uuid4().hex)
+                    logging.getLogger(__name__).info('Settings follow entities renamed in Home Assistant: %s', names)
+        except Exception as error:
+            # An older gateway does not offer the lookup; the entity then reads as missing, as before.
+            self.rename_checked = checked
+            logging.getLogger(__name__).warning('Renamed entities could not be followed: %s', error)
+
+    def note_renamed_meters(self, meters, entity_names):
+        """A notice for each device whose meter Home Assistant renamed."""
+        changed = False
+        for key in [key for key in self.operation_errors if key.startswith('renamed_meter:')]:
+            if key.removeprefix('renamed_meter:') not in meters:
+                self.operation_errors.pop(key)
+                changed = True
+        for old, new in meters.items():
+            name = entity_names.get(new) or new
+            item = dict(key='app:renamed_meter:'+old, stage='configuration', severity='warning',
+                title=f'{name}: its energy meter was renamed',
+                detail=f'Home Assistant renamed {old} to {new}. The meter is this device\'s identity in SHS, so its settings were not moved to the new name.',
+                next_step=f'Rename {new} back to {old} in Home Assistant to keep the device as it was.',
+                fix={'kind': 'entity', 'entity_id': new})
+            if self.operation_errors.get('renamed_meter:'+old) != item:
+                self.operation_errors['renamed_meter:'+old] = item
+                changed = True
+        if changed:
+            self.wake_projection.set()
+
+    async def tend_room_thermometers(self):
+        """Follow renamed thermometers and note ones Home Assistant moved to another room. Never stops a projection."""
+        if self.room_thermometers is None or self.configuration is None:
+            return
+        try:
+            async def rewrite(names):
+                options = self.configuration.options()
+                rooms = {room: ({**bindings, 'temperature_entity_id': names[bindings['temperature_entity_id']]}
+                    if isinstance(bindings, dict) and bindings.get('temperature_entity_id') in names else bindings)
+                    for room, bindings in (options.get('rooms') or {}).items()}
+                if rooms != options.get('rooms'):
+                    await self.configuration.commit(self.configuration.revision, {**options, 'rooms': rooms}, uuid4().hex)
+            await self.room_thermometers.follow_renames(rewrite)
+            await self.room_thermometers.note_areas(room_probes(self.configuration.options()),
+                (self.mirror.context or {}).get('entity_areas', {}))
+        except Exception as error:
+            logging.getLogger(__name__).warning('Room thermometers could not be tended: %s', error)
+
     @profiled('projection')
     async def project(self):
+        await self.follow_entity_renames()
+        await self.tend_room_thermometers()
         try:
             h = self.household
             self.cached = dict(devices=await h.async_cached_device_configuration(),home=await h.async_cached_home_configuration(),
@@ -606,7 +715,8 @@ class AppEngine:
             await self.request_plan(household)
             if household._plan_configuration_changed:
                 await asyncio.sleep(5)
-        await self.periodic(household.async_replan_poll,PLAN_EXCHANGE_INTERVAL_MINUTES*60,
+        drain = next(value for value in self.history_drains.values() if value.household is household)
+        await self.periodic(drain.plan_exchange,PLAN_EXCHANGE_INTERVAL_MINUTES*60,
             offset=random.uniform(*PLAN_EXCHANGE_OFFSET_SECONDS))
 
     async def complete_backend_selection(self, household):
@@ -805,7 +915,14 @@ class AppEngine:
             self.spawn(self.cloud_job(self.environment, self.editor.import_device_setups, stage='website_choices'),
                        'device_settings_import')
             for environment, h in self.households.items():
+                async def sync_rooms(environment=environment, household=h):
+                    async def publish():
+                        await self.room_connections.sync(environment)
+                        household._pipeline_error('room_connections', None)
+                    await self.cloud_job(environment, publish, stage='room_connections')
                 operations = [('planning','upload',lambda h=h:self.planning(h)),
+                    ('heating_history','heating_inputs',self.history_drains[environment].run),
+                    ('room_connections','room_connections',lambda sync=sync_rooms:self.periodic(sync,15)),
                     ('cloud_refresh','cloud_status',lambda h=h:self.periodic(h.async_request_refresh,60)),
                     ('room_observations','room_observations',lambda h=h:self.periodic(h.async_room_observations,60)),
                     ('input_accuracy','cloud_status',lambda h=h:self.periodic(h.async_report_input_accuracy,60)),

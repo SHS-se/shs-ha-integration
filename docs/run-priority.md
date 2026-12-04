@@ -21,6 +21,7 @@ could go without its present power and still meet its accepted objective.
 |---|---|
 | Car | Capacity left in its contiguous authorised windows, less the planned energy still to deliver and the shortfall carried from measured delivery, divided by its present power. |
 | House battery | The same, against its stored-energy objective: target minus measured state of charge, up to the objective's deadline. A nearly full battery is urgent when its window is about to close. |
+| Car under a manual charge override | Hours left before the override's deadline less the hours full power needs; below every other run once that is no longer positive or there is no deadline ([EV charge override](ev-charge-override.md)). |
 | Room heater | The pause the room can tolerate at its current comfort floor, constrained by future accepted floors. The estimate uses the thermostat's own temperature (the room sensor for a relay), cooling while paused and warming after resuming. A room with no known current floor is treated as at its limit. |
 
 Capacity a run can recover in comes from its own windows at their authorised
@@ -48,9 +49,51 @@ heater on or off). The same calculation restores power as capacity returns.
 
 - Sizing is absolute, so a meter that has not caught up cannot ratchet a
   setting, and a command in flight needs no second adjustment.
+- A car current change is in flight until the capacity journal settles it:
+  the car reports the setting and its meter reports afterwards. Meanwhile the
+  car holds the greater of that setting and its measured draw, against the
+  grid meter too, and is not raised again (boosts included). Reductions for
+  more load still apply at once. Until the car reports a sent current, for up
+  to the 60-second response window, the old readback is not a change to
+  rewrite; once it has reported, a different value is switched back as
+  before. A running car's increase within its live share is admitted by that
+  share, not refused by the whole-house check that also reserves the peaks
+  of the heaters it was shared with. On 20 November 2026 the 5 s grid meter
+  moved before the car's meter (25–60 s) and Tessie's readback (about 40 s),
+  the readback was rewritten every poll, and the current hunted between 10
+  and 13 A.
+- A car current change is held until the car's meter, reported after the
+  send, shows it drawing that current within one ampere, and at most two
+  minutes after it was sent. Each minute's resend of an unapplied 5 A had
+  restarted the hold and pinned the car at 5 A (20 November 2026).
+  The Easee meter reports only when its reading changes, so a steady new
+  current never settled and the car stayed at 5 A with capacity for 12 A
+  (20 November 2026). The car applied that change after about 64 s and
+  Tessie showed it after 116 s.
+- After a car current is sent, it is raised again only once the car's
+  meter, read after the send, shows it drawing that current within one
+  ampere, or after a minute without that confirmation (a car can stay below
+  its setting). Reductions still apply at once. Tessie's readback cannot
+  confirm: it echoes the sent value before the call returns. As the car
+  ramped up on 20 November 2026 SHS sent 7, 11, 12 and 11 A within 14
+  seconds, because the echo and a still-ramping meter below the new current
+  settled each change, in planned charging as much as in an override.
+- The same car current is not sent again within a minute of sending it. The
+  car can drop a current sent before it starts charging, which this corrects.
+  Tessie echoes a sent current before its service call returns, which settles
+  the change at once, and then polls the car's older value. On 20 November
+  2026 that sent the same 14 A every ten seconds while the car reported 16
+  and 11 A. A charging switch reported on only as that echo is not the car
+  charging, so a later off is not an outside stop.
 - An increase is funded only by capacity that is measurably free. Until its
   meter shows the drop, a load still holds the greater of its setting and its
   measured draw. Pending starts stay reserved separately.
+- A car start that counts on commanded battery charge being released is
+  decided by the same sharing, with the car sized as it will be once its
+  switch is on. It starts only at the share the running car keeps. On 20
+  November 2026 the start assumed the release while live priority kept the
+  more pressing battery, so the charger was switched on and off every few
+  seconds.
 - Choices within six minutes or a tenth of each other count as the same impact
   and keep the current allocation.
 - A boost above the plan earns delivery credit, so it is reclaimed first only

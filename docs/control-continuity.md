@@ -27,6 +27,17 @@ Verification and identifies a previous mapped actuator that is still active.
 SHS accounts for held loads and issued commands when admitting other devices.
 Only a current battery writer can promise discharge for a new load.
 
+## Room thermostat Heat activation
+
+User requirement, 27 November 2026. Controlling may switch a reviewed room
+heating thermostat from Off to Heat for the accepted room setpoint. Before
+activation, the gateway captures its native mode and saved target, checks the
+thermostat readings and advertised Heat/Off modes, and admits the heater's full
+startup demand. The saved target can call for heat immediately. After Heat is
+reported, SHS applies the planned target. Live priority may keep the thermostat
+Off. Other HVAC modes remain with their existing owner. Verification simulates
+the same settings in memory.
+
 ## What restores captured settings
 
 These explicit actions can return a device SHS still owns to the baseline
@@ -40,6 +51,13 @@ captured when SHS first took control.
 If the actuator is unavailable when a release is due, the handover waits and
 completes as soon as it reports (status `pending`, then `fault` after five
 minutes). Returning to Controlling or switching to Verification cancels it.
+
+For a room thermostat captured in Off, an explicit release restores Off before
+restoring its saved target with Off selected. A device that cannot confirm both
+settings stays pending. A target changed externally since SHS last set it is
+preserved. An external change to a different HVAC mode is also preserved. Older
+ownership records with a numerical thermostat target were captured in Heat;
+loading them records that original Heat mode independently of the current mode.
 
 Re-admission after a change to what the group executes starts in Verification.
 It follows the same no-write rule as choosing Verification on the select.
@@ -55,6 +73,23 @@ not hand the device back, keeps the baseline it captured first, and reports the
 reverted entities as `reverted_external_change` on the device status with a
 warning in the log. For hot water, only heating SHS permitted may finish after
 an inhibition starts; heating switched on outside SHS is switched off again.
+
+### Car charging stopped outside SHS
+
+User requirement, 20 November 2026: a car cannot be unplugged while it is
+charging. When the car's charge switch reported charging after SHS switched it
+on, and then reports off without SHS commanding it off, planned charging pauses
+for one minute instead of being switched back. If the car is still connected
+after the minute, planned charging resumes. Each further stop made outside SHS
+starts another one-minute pause. The pause is journalled with the charger's
+ownership record, so a restart during it does not restart charging early. The
+pause is not a release: the captured baseline, ownership and every other rule
+here are unchanged. Tessie echoes SHS's switch-on before the call returns and
+writes the switch again only when it changes, so the car counts as charging once
+it reports on after that call returns, or once the switch turns off at least 30
+seconds after it. An off within those 30 seconds is still SHS's own command
+landing. On 20 November 2026 an outside stop 60 seconds after SHS started the
+car was switched back on 0.6 seconds later, because only a fresh report counted.
 
 To operate a device by hand, use what releases it: the select or a configured
 manual-override entity. This supersedes the earlier `overridden` latch, which

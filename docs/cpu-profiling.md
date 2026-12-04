@@ -1,5 +1,46 @@
 # CPU, memory and I/O investigation
 
+## 1 December 2026 app investigation
+
+App beta.235 retained two cloud records of 9.8 and 10.3 MB, mostly accepted
+plans (about 8 MB each). The heating cursors themselves were only 42 KB.
+The built-in samples measured 62.6% of one core from 07:30–08:31 Stockholm
+time, with about 66 HA statistics requests/minute. After the history backfill
+finished, 08:33–09:28 averaged 30.3% of one core and 3.1 statistics
+requests/minute. The host has four cores. Both backend cursors reached the
+400-day horizon, with current recent history and no pending probe repairs.
+
+A 45-second external `py-spy` capture retained 355 active GIL-held samples
+and reported 28 sampling errors. Of the retained samples, 54.4% included
+`deepcopy` and 18.9% included JSON processing. Configuration reads, dashboard
+schedule building and record persistence were prominent. These are sample
+shares, not exact CPU percentages; failed samples are excluded.
+
+App beta.236 reuses the schedule for an unchanged plan and operational state,
+and resolves options once per synchronous entity projection. The history
+drain inspects shared committed records, then merges only its changed fields
+into a private top-level draft. Equal, already durable counter qualification
+does not cause another full-record save. Record writes capture immutable JSON
+bytes before yielding, rather than copying the object graph first. Atomic
+replacement, imported metadata, fsyncs, source fences and acknowledgement rules
+remain in force. A cancelled save invalidates the read cache, since its worker
+may already have replaced the file.
+
+Matched local Python 3.13 synthetic measurements (median process CPU):
+
+| Workload | beta.235 | beta.236 |
+| --- | ---: | ---: |
+| Idle drain check, 8.6 MB cloud record | 28.1 ms | 0.005 ms |
+| Acknowledged history chunk, same record | 263.9 ms | 124.1 ms |
+| 21-device mode projection, 29 KB options | 10.5 ms | 0.27 ms |
+| Unchanged dashboard schedule, 384 slots per scope | 18.6 ms | below 0.001 ms |
+
+The chunk benchmark uses real durable file writes but synthetic collection and
+acknowledgements, with unchanged empty counter qualification. It excludes HA
+history queries, network latency and the real retained counter ledger. These
+figures isolate the copying/serialization changes; they are not a measured
+whole-app or whole-host reduction after deployment.
+
 For the October 2026 app event-churn fix and matched archive benchmarks, see
 [battery command cadence and verification](battery-command-cadence.md). The earlier
 8.7×/28× steady-demand replay is not a deployed performance estimate.

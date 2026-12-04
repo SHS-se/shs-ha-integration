@@ -277,6 +277,12 @@ class ShsApiClient:
     async def upload_room_observations(self, rooms: dict, slots: list) -> dict[str, Any]:
         return await self._request("POST", "energy-room-observations", {"rooms": rooms, "slots": slots})
 
+    async def read_room_connections(self) -> dict[str, Any]:
+        return await self._request("GET", "energy-room-connections")
+
+    async def publish_room_connections(self, document: dict) -> dict[str, Any]:
+        return await self._request("POST", "energy-room-connections", document)
+
     async def read_device_setups(self) -> list[dict]:
         """Read saved choices, including retired rows, for the paired home."""
         result = await self._request("GET", "energy-optimisation-ingest")
@@ -379,6 +385,9 @@ class ShsApiClient:
         pool_slots: list[dict[str, Any]] | None = None,
         *,
         device_inventory_complete: bool = False,
+        heating_observations: list[dict[str, Any]] | None = None,
+        heating_probe_observations: list[dict[str, Any]] | None = None,
+        room_humidity: list[dict[str, Any]] | None = None,
         replan_request_id: str | None = None,
         replan_recommendation: str | None = None,
         execution_replan: ExecutionReplan | None = None,
@@ -407,6 +416,13 @@ class ShsApiClient:
         # Optional quarter series are omitted when this is only a device
         # inventory exchange; an explicitly complete empty inventory remains
         # meaningful through device_inventory_complete.
+        if heating_observations is not None:
+            body["heating_observations"] = heating_observations
+        if heating_probe_observations is not None:
+            body["heating_probe_observations"] = heating_probe_observations
+        # Each room's hourly humidity, for the rooms that name a humidity sensor.
+        if room_humidity:
+            body["room_humidity"] = room_humidity
         if thermal_slots:
             body["thermal_slots"] = thermal_slots
         if price_slots:

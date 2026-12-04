@@ -15,6 +15,7 @@ import test_battery_gateway as battery_fixtures
 from gateway_fixture import IDENTITY
 from gateway_wire import filter_sources
 from test_execution_mode_select import load_adapter
+from shs_core.command_journal import OffTemperature
 from shs_core.controller_inputs import configured_entity_ids
 from shs_core.gateway_journal import digest, GatewayConflict
 from shs_core.gateway_service import GatewayService
@@ -66,6 +67,24 @@ class Hass:
 
 
 class MetadataTests(unittest.IsolatedAsyncioTestCase):
+    async def test_vehicle_readiness_reads_only_the_durable_clock(self):
+        clock = {'entity_id':'device_tracker.synthetic_vehicle', 'home':False, 'elapsed_seconds':7200}
+        self.source.service.stream.call = AsyncMock(return_value=clock)
+        result = await self.source.request('vehicle_readiness', {})
+        self.assertEqual(result, clock)
+        self.source.service.stream.call.assert_awaited_once_with('load_record', 'ev_readiness')
+        with self.assertRaises(ValueError):
+            await self.source.request('vehicle_readiness', {'entity':'device_tracker.other'})
+
+    async def test_probe_topology_request_is_targeted_read_only(self):
+        facts = {'sensor.air':{'companions':['sensor.humidity'],'cohort_key':None}}
+        self.source.history = SimpleNamespace(probe_sources=AsyncMock(return_value=facts))
+        result = await self.source.request('probe_sources', {'entities':['sensor.air']})
+        self.assertEqual(result, facts)
+        self.source.history.probe_sources.assert_awaited_once_with({'sensor.air'})
+        with self.assertRaises(ValueError):
+            await self.source.request('probe_sources', {'entities':'sensor.air'})
+
     async def test_metadata_cannot_reopen_admission_during_a_verification_save(self):
         started, finish = asyncio.Event(), asyncio.Event()
         async def persist(_):
@@ -199,7 +218,7 @@ class MetadataTests(unittest.IsolatedAsyncioTestCase):
             required_import=required_import, import_limit=import_limit, SigenAdapter=SigenAdapter,
             ControlDeadlineError=ControlDeadlineError, HeatingDeferred=HeatingDeferred, empty_capacity=empty_capacity, capacity_bound=capacity_bound,
             commanded_controls=commanded_controls, _current=_current, EV_WATTS_PER_AMP=EV_WATTS_PER_AMP, actuator_targets=actuator_targets, device_power_bound=device_power_bound, PowerHistoryError=PowerHistoryError,
-            observe_power_peak=observe_power_peak, observe_setting_peak=observe_setting_peak, merge_power_peaks=merge_power_peaks, RetryBackoff=RetryBackoff, capacity_key=capacity_key, house_meter_errors=house_meter_errors,
+            OffTemperature=OffTemperature, observe_power_peak=observe_power_peak, observe_setting_peak=observe_setting_peak, merge_power_peaks=merge_power_peaks, RetryBackoff=RetryBackoff, capacity_key=capacity_key, house_meter_errors=house_meter_errors,
             HouseMeterError=HouseMeterError, GridCapacityConfigurationError=GridCapacityConfigurationError, ControlObservationError=ControlObservationError,
             battery_import_bound=battery_import_bound, battery_discharge_ceiling=battery_discharge_ceiling, CHARGING_MODES=CHARGING_MODES, device_mode=device_mode,
             promised_credit_w=promised_credit_w, proportional_supply=proportional_supply))
@@ -525,6 +544,88 @@ class MetadataTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(self.service.configuration_pending)
             await self.tasks.pop()
             self.assertEqual(self.service.configuration_revision, revision+1)
+
+    async def test_each_temperature_sensors_permanent_id_reaches_the_app_and_follows_a_rename(self):
+        """Synthetic sensors. The app follows a room's thermometer through a rename by this ID."""
+        states = {'sensor.synthetic_air': {'device_class': 'temperature'}, 'sensor.synthetic_power': {'device_class': 'power'},
+                  'sensor.synthetic_unregistered': {'device_class': 'temperature'}}
+        identities = {'sensor.synthetic_air': 'registry-air', 'sensor.synthetic_power': 'registry-power'}
+        self.hass.states.async_all = lambda: [SimpleNamespace(entity_id=entity, attributes=attributes) for entity, attributes in states.items()]
+        registry = self.source.request.__globals__['er'].async_get(self.hass)
+        registry.async_get = lambda entity: SimpleNamespace(id=identities[entity], platform='synthetic') if entity in identities else None
+        self.hass.fire(REGISTRY_UPDATED, action='update', entity_id='sensor.synthetic_air')
+        await self.tasks.pop()
+        self.assertEqual(self.source.last_context['entity_registry_ids'], {'sensor.synthetic_air': 'registry-air'})
+        states['sensor.synthetic_bedroom_air'] = states.pop('sensor.synthetic_air')
+        identities['sensor.synthetic_bedroom_air'] = identities.pop('sensor.synthetic_air')
+        self.hass.fire(REGISTRY_UPDATED, action='update', entity_id='sensor.synthetic_bedroom_air', old_entity_id='sensor.synthetic_air')
+        await self.tasks.pop()
+        self.assertEqual(self.source.last_context['entity_registry_ids'], {'sensor.synthetic_bedroom_air': 'registry-air'})
+
+    async def test_each_configured_entitys_permanent_id_reaches_the_app_and_its_new_name_is_found(self):
+        """Synthetic entities. Any entity the settings name is followed through a rename by this ID."""
+        states = {'switch.synthetic_heater': {}, 'sensor.synthetic_power': {'device_class': 'power'}}
+        identities = {'switch.synthetic_heater': 'registry-heater', 'sensor.synthetic_power': 'registry-power',
+                      'sensor.synthetic_unconfigured': 'registry-other'}
+        self.hass.states.async_all = lambda: [SimpleNamespace(entity_id=entity, attributes=attributes) for entity, attributes in states.items()]
+        er = self.source.request.__globals__['er']
+        registry = er.async_get(self.hass)
+        registry.async_get = lambda entity: SimpleNamespace(id=identities[entity], platform='synthetic') if entity in identities else None
+        self.source.sources = lambda: {'switch.synthetic_heater', 'sensor.synthetic_power', 'sensor.synthetic_missing'}
+        self.hass.fire(REGISTRY_UPDATED, action='update', entity_id='switch.synthetic_heater')
+        await self.tasks.pop()
+        self.assertEqual(self.source.last_context['entity_registry_ids'],
+                         {'switch.synthetic_heater': 'registry-heater', 'sensor.synthetic_power': 'registry-power'})
+        by_identity = {'registry-heater': 'switch.synthetic_office_heater'}
+        resolve = getattr(er, 'async_resolve_entity_id', None)
+        er.async_resolve_entity_id = lambda registry, reference: by_identity.get(reference)
+        try:
+            self.assertEqual(await self.source.request('entity_names', {'registry_ids': ['registry-heater', 'registry-gone']}),
+                             {'registry-heater': 'switch.synthetic_office_heater'})
+            with self.assertRaises(ValueError):
+                await self.source.request('entity_names', {'registry_ids': 'registry-heater'})
+        finally:
+            if resolve is None:
+                del er.async_resolve_entity_id
+            else:
+                er.async_resolve_entity_id = resolve
+
+    async def test_a_renamed_control_keeps_shs_s_captured_setting_before_the_new_context_settles(self):
+        """Synthetic entities. Only the name changes: nothing is commanded or handed back."""
+        from shs_core.device_ownership import DeviceOwnership
+        saved = []
+        ownership = DeviceOwnership(SimpleNamespace(async_save=AsyncMock(side_effect=lambda value: saved.append(deepcopy(value)))))
+        ownership.records['pool'] = {'originals': {'switch.synthetic_pump': 'off'},
+                                     'options': {'pool_pump_entity': 'switch.synthetic_pump'}}
+        self.physical.ownership = ownership
+        self.hass.fire(REGISTRY_UPDATED, action='update', entity_id='switch.synthetic_pool_pump', old_entity_id='switch.synthetic_pump')
+        self.assertTrue(self.service.configuration_pending)
+        await self.tasks.pop()
+        self.assertEqual(ownership.records['pool'], {'originals': {'switch.synthetic_pool_pump': 'off'},
+                                                     'options': {'pool_pump_entity': 'switch.synthetic_pool_pump'}})
+        self.assertEqual(saved[-1]['records'], ownership.records)
+        self.assertFalse(self.calls)
+
+    async def test_each_temperature_sensors_device_and_whether_it_is_diagnostic_reach_the_app(self):
+        """Synthetic sensors. A thermometer's own chip temperature is not a second thermometer for its room."""
+        states = {'sensor.synthetic_air': {'device_class': 'temperature'}, 'sensor.synthetic_air_chip': {'device_class': 'temperature'},
+                  'sensor.synthetic_alarm_air': {'device_class': 'temperature'}, 'sensor.synthetic_power': {'device_class': 'power'},
+                  'sensor.synthetic_template_air': {'device_class': 'temperature'}}
+        entries = {'sensor.synthetic_air': SimpleNamespace(id='registry-air', platform='synthetic', device_id='device-air', entity_category=None),
+                   # Home Assistant gives the category as an enum; anything with that value counts.
+                   'sensor.synthetic_air_chip': SimpleNamespace(id='registry-chip', platform='synthetic', device_id='device-air',
+                                                                entity_category=SimpleNamespace(value='diagnostic')),
+                   'sensor.synthetic_alarm_air': SimpleNamespace(id='registry-alarm', platform='synthetic', device_id='device-alarm', entity_category=None),
+                   'sensor.synthetic_power': SimpleNamespace(id='registry-power', platform='synthetic', device_id='device-air', entity_category='diagnostic'),
+                   'sensor.synthetic_template_air': SimpleNamespace(id='registry-template', platform='synthetic', device_id=None, entity_category='diagnostic')}
+        self.hass.states.async_all = lambda: [SimpleNamespace(entity_id=entity, attributes=attributes) for entity, attributes in states.items()]
+        registry = self.source.request.__globals__['er'].async_get(self.hass)
+        registry.async_get = entries.get
+        self.hass.fire(REGISTRY_UPDATED, action='update', entity_id='sensor.synthetic_air_chip')
+        await self.tasks.pop()
+        self.assertEqual(self.source.last_context['entity_device_ids'], {'sensor.synthetic_air': 'device-air',
+            'sensor.synthetic_air_chip': 'device-air', 'sensor.synthetic_alarm_air': 'device-alarm'})
+        self.assertEqual(self.source.last_context['diagnostic_entities'], ['sensor.synthetic_air_chip', 'sensor.synthetic_template_air'])
 
     async def test_device_area_move_and_area_rename_reach_the_app_without_handover(self):
         self.hass.entity_areas = {'sensor.pool_heater_power': 'pool_pump_room'}

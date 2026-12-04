@@ -20,7 +20,8 @@ from typing import Any, Callable, Optional
 from math import isfinite
 
 from .planning_warnings import planning_warning
-from .room_electrical import OnPowerEvidence
+from .native_commands import native_thermostat_facts
+from .room_electrical import OnPowerEvidence, RUNNING_POWER_MODEL_METHOD, retain_running_power_model
 
 from .const import (
     EV_CHARGE_EFFICIENCY,
@@ -727,19 +728,7 @@ def thermostat_facts(mapping, read_state):
     if len(targets) != 1 or not targets[0].startswith("climate."):
         return None
     state = read_state(targets[0])
-    if state is None or state.state != "heat":
-        return None
-    attrs = state.attributes
-    fields = dict(minimum_c="min_temp", maximum_c="max_temp", step_c="target_temp_step",
-                  current_temperature_c="current_temperature", target_temperature_c="temperature")
-    values = {key: attrs.get(attribute) for key, attribute in fields.items()}
-    if (any(type(v) not in (int, float) or not isfinite(v) for v in values.values())
-            or values["step_c"] <= 0 or values["maximum_c"] < values["minimum_c"]
-            or not values["minimum_c"] <= values["target_temperature_c"] <= values["maximum_c"]
-            or attrs.get("hvac_action") not in ("heating", "idle", "off")):
-        return None
-    return dict(entity_id=targets[0], **values,
-                hvac_action="heating" if attrs["hvac_action"] == "heating" else "idle")
+    return native_thermostat_facts(targets[0], state)
 
 
 def build_device_models(
@@ -815,7 +804,11 @@ def build_device_models(
             # watts remain observations, never replacements for that bound.
             active_power_w = pool_power_w.get(str(device["key"]))
         if path == "room":
-            active_power_w = room_on_power[str(device["key"])].expected_w
+            evidence = room_on_power[str(device["key"])]
+            if device.get("category") == "heating":
+                active_power_w, room_inference = retain_running_power_model(device, control_mappings, evidence)
+            else:
+                active_power_w, room_inference = evidence.expected_w, {"on_power": evidence.as_inference()}
         if path == "boiler":
             # Quarter means describe energy, not an element's running draw.
             # Preserve observed on-cycle power while its live sensor is idle.
@@ -836,7 +829,7 @@ def build_device_models(
                 for weekday, profile in empirical["by_weekday"].items()
             },
             **({"running_power_w": active_power_w} if path == "boiler" else {}),
-            **({"on_power": room_on_power[str(device["key"])].as_inference()} if path == "room" else {}),
+            **(room_inference if path == "room" else {}),
         }
         if planning_role == "base_load":
             continue
@@ -861,7 +854,7 @@ def build_device_models(
             forecast_w.append(empirical["by_weekday"][local.weekday()][
                 local.hour * 4 + local.minute // 15
             ])
-        device_models.append({
+        model = {
             **device,
             "load_type": device.get(
                 "load_type", device["suggested_load_type"]
@@ -870,7 +863,16 @@ def build_device_models(
             "control_type": control_type,
             "forecast_w_by_slot": forecast_w,
             **({"planning_service": "pool"} if path == "pool" else {}),
-        })
+        }
+        model.pop("running_power_model", None)
+        selected = device["inference"].get("on_power")
+        if (path == "room" and device.get("category") == "heating" and isinstance(selected, dict)
+                and selected.get("model_method") == RUNNING_POWER_MODEL_METHOD
+                and all(isinstance(selected.get(field), str) and selected[field] for field in ("revision", "binding"))
+                and type(active_power_w) in (int, float) and isfinite(active_power_w) and active_power_w > 0
+                and selected.get("expected_w") == active_power_w):
+            model["running_power_model"] = {field: selected[field] for field in ("revision", "binding")}
+        device_models.append(model)
     if device_gaps:
         raise OptimisationInputError(*device_gaps, remedy=REMEDY_DEFECT)
     return device_models, degraded

@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from shs_app.records import RecordStore
+from shs_core.durable_record import DurableRecord
 
 
 class RecordTests(unittest.IsolatedAsyncioTestCase):
@@ -49,6 +50,52 @@ class RecordTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(asyncio.CancelledError):
                 await first
         self.assertEqual(await self.store.async_load(), {'first':True})
+
+    async def test_write_snapshot_is_private_and_never_deepcopies_the_input(self):
+        class NoCopy(dict):
+            def __deepcopy__(self, memo):
+                raise AssertionError('serialized records do not need an object-graph copy')
+        data=NoCopy(nested={'values':[1]})
+        entered,finish=threading.Event(),threading.Event()
+        write=self.store._write
+        def blocked(snapshot):
+            entered.set()
+            finish.wait(5)
+            write(snapshot)
+        with patch.object(self.store,'_write',side_effect=blocked):
+            saving=asyncio.create_task(self.store.async_save(data))
+            try:
+                self.assertTrue(await asyncio.to_thread(entered.wait,2))
+                data['nested']['values'].append(2)
+            finally:
+                finish.set()
+            await saving
+        self.assertEqual(await self.store.async_load(),{'nested':{'values':[1]}})
+        self.assertEqual(json.loads(self.path.read_bytes())['minor_version'],3)
+
+    async def test_cancel_after_replace_reloads_committed_progress_before_the_next_merge(self):
+        record=DurableRecord(self.store,json.dumps,json.loads)
+        await record.async_read()
+        replaced,finish=threading.Event(),threading.Event()
+        write=self.store._write
+        def blocked(snapshot):
+            write(snapshot)
+            replaced.set()
+            finish.wait(5)
+        with patch.object(self.store,'_write',side_effect=blocked):
+            saving=asyncio.create_task(record.async_save({'cursor':'committed'}))
+            try:
+                self.assertTrue(await asyncio.to_thread(replaced.wait,2))
+                saving.cancel()
+            finally:
+                finish.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await saving
+        self.assertEqual(await record.async_read(),{'cursor':'committed'})
+        draft=await record.async_load()
+        draft['unrelated']='kept'
+        await record.async_save(draft)
+        self.assertEqual(await self.store.async_load(),{'cursor':'committed','unrelated':'kept'})
 
     async def test_invalid_envelope_fails_without_overwriting_source(self):
         self.path.write_text('{}')
