@@ -38,6 +38,13 @@ reported, SHS applies the planned target. Live priority may keep the thermostat
 Off. Other HVAC modes remain with their existing owner. Verification simulates
 the same settings in memory.
 
+User requirement, 5 December 2026. A room heat pump (an Inverter load on one
+`climate` control) is switched between Heat and Off and its own temperature
+setting is never written; see
+[the constraint requirements](constraint-requirements.md). Its Heat activation
+is this same admitted activation at the unit's own saved setting, with no target
+applied afterwards.
+
 ## What restores captured settings
 
 These explicit actions can return a device SHS still owns to the baseline
@@ -58,6 +65,12 @@ settings stays pending. A target changed externally since SHS last set it is
 preserved. An external change to a different HVAC mode is also preserved. Older
 ownership records with a numerical thermostat target were captured in Heat;
 loading them records that original Heat mode independently of the current mode.
+
+For a room heat pump the baseline is its mode. A unit captured in Heat that SHS
+switched Off, for the schedule or as a pause, is returned to Heat; a unit
+captured Off is returned to Off. Its temperature setting is the owner's and is
+not written, except that a setting an earlier version of SHS wrote is returned
+to the captured one unless it has been changed since.
 
 Re-admission after a change to what the group executes starts in Verification.
 It follows the same no-write rule as choosing Verification on the select.
@@ -249,3 +262,15 @@ It does not authorize writes on missing/expired plans, missing observations,
 restarts or faults. Those cases still hold the last sent setting. A timed manual
 room override replaces the scheduled floor and economic preheat; cancel/expiry
 restores the current accepted schedule, with normal import admission.
+
+### 5 December 2026 — room heat pumps switched by mode
+
+The owner required that an air conditioner's temperature setting is never
+written: heat is Heat at the unit's own setting and no heat is Off. This is
+normal execution of the accepted schedule and changes neither half of the rule.
+Off and Heat are sent only where a setpoint was sent before: for a current plan
+with a current room target and observation, an admitted override, or measured
+import relief. Missing or expired plans, missing observations, restarts and
+faults still hold the last setting sent. Verification still relinquishes at the
+current settings, and explicit handover returns the captured mode as described
+under "What restores captured settings".

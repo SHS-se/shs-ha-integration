@@ -11,7 +11,8 @@ from time import perf_counter
 from uuid import uuid4
 
 from .command_journal import Command
-from .native_commands import finite, native_command, native_thermostat_facts, heating_setpoint
+from .native_commands import (finite, native_command, native_thermostat_facts, heating_setpoint,
+    supports_heat_activation)
 from .native_numbers import floor_native
 from .grid_capacity import EV_WATTS_PER_AMP, GridCapacityConfigurationError
 from .device_ownership import DeviceOwnership
@@ -52,6 +53,21 @@ CAR_STOP_SECONDS = 60
 CAR_STOP_SHORT = 0.01
 # Restarts and reconnects hide an entity for about a minute; longer needs attention.
 OBSERVATION_GRACE_SECONDS = 5 * 60
+
+
+def heat_pump_by_mode(model, mapping):
+    """Whether room heat is delivered by switching this unit between Heat and Off.
+
+    User requirement, 5 December 2026: a room heat pump (an Inverter load on a
+    Setpoint control, such as an air conditioner) heats at the setting chosen
+    on the unit itself. Heat is the unit's Heat mode and no heat is Off. SHS
+    never writes its temperature setting. Floor and other resistive
+    thermostats keep the ambient-following setpoint and stay in Heat.
+    """
+    targets = actuator_targets(mapping)
+    return (mapping.get('control_type') == 'setpoint' and model.get('category') == 'heating'
+            and model.get('load_type') == 'inverter' and device_planning_path(model) == 'room'
+            and len(targets) == 1 and targets[0].startswith('climate.'))
 
 
 class ControlObservationError(ValueError):
@@ -474,9 +490,12 @@ class DeviceOperations:
                         # An earlier Heat write may still be outstanding even when the equipment reads Off.
                         await self.command(entity, 'off')
                         await self.confirm(lambda: self.matches(entity, 'off'), 'Thermostat has not returned to Off')
-                    elif record.get('heating_suspended') == entity and self.actuator_state(entity).state == 'off':
+                    elif ((record.get('heating_suspended') == entity or record.get('mode_commands', {}).get(entity) == 'off')
+                          and self.actuator_state(entity).state == 'off'):
                         await self.command(entity, 'heat')
                         await self.confirm(lambda: self.matches(entity, 'heat'), 'Thermostat has not returned to heating mode')
+                    if entity in record.get('mode_commands', {}) and entity not in record.get('last_commands', {}):
+                        continue  # A heat pump's own setting was never written, so there is none to return.
                     if entity not in changed:
                         if mode and self.matches(entity, 'off'):
                             # An earlier target may still be in flight even if the saved value is visible.
@@ -934,7 +953,7 @@ class DeviceOperations:
         permitted = permission == 'on' and commanded.get(entity,'on') == 'on'
         return heating_permission(planned,permitted,demand)
 
-    async def pause_thermostat(self, device, options, entity, accepted=None):
+    async def pause_thermostat(self, device, options, entity, accepted=None, *, by_mode=False):
         """Stop a thermostat's call for heat while it stays in Heat.
 
         User requirement, 10 November 2026: a controller-driven pause never
@@ -944,10 +963,24 @@ class DeviceOperations:
         call for heat ends whatever its dead zone. Scheduled import relief and
         manual heating-override relief share this routine. `accepted` is the
         target to return to; the pause keeps the first one it was given.
+
+        A room heat pump (`by_mode`) is the exception (5 December 2026): its
+        own setting is never written, so it pauses by Off and returns to Heat
+        through the normal admitted Heat activation.
         """
         state = self.actuator_state(entity)
         if not entity.startswith('climate.'):
             raise HeatingDeferred('Thermostat cannot pause heating')
+        if by_mode:
+            if state.state not in ('heat', 'off') or not supports_heat_activation(state.attributes):
+                raise HeatingDeferred('Thermostat cannot pause its current mode')
+            if state.state == 'heat':
+                record = await self.capture(device, options, [entity])
+                record['heating_suspended'] = entity
+                record['mode_commands'] = {entity: 'off'}
+                await self.save()
+                await self.command(entity, 'off')
+            return {'state': 'manual', 'reason': 'Making room for a heating override'}
         record = self.ownership.records.get(device)
         if state.state == 'off' and record and record.get('heating_suspended') == entity:
             # Paused with Off by an earlier version. It is already not
@@ -1036,6 +1069,7 @@ class DeviceOperations:
             raise ValueError("; ".join(errors))
         from .room_targets import room_target, requested_heat
         model = next(m for m in models if m["key"] == key)
+        by_mode = heat_pump_by_mode(model, mapping)
         area = mapping.get('room_area_id')
         room_interval = (model.get('category') == 'heating' and command['type'] in ('heating_schedule', 'switch_schedule'))
         room_override = target_c is not None and model.get('category') == 'heating' and area
@@ -1048,7 +1082,9 @@ class DeviceOperations:
             temperature = self.controlled_room_temperature(options, area, selected)
             native = self.actuator_state(actuator_targets(mapping)[0])
             # Native HVAC action, not an ambient-derived setpoint, carries the hysteresis state.
-            previous = native.state == 'on' if kind == 'switch_schedule' else native.attributes.get('hvac_action') == 'heating'
+            # A heat pump is on while SHS has it in Heat; its compressor idles on its own setting.
+            previous = (native.state == 'on' if kind == 'switch_schedule' else native.state == 'heat' if by_mode
+                        else native.attributes.get('hvac_action') == 'heating')
             economic = False if room_override else (command.get('heating') is True or command.get('on_seconds') == 900)
             room_demand = requested_heat(temperature, required, economic=economic, previous=previous,
                                         curtailed=bool((slot or {}).get('heating_curtailed')))
@@ -1061,7 +1097,24 @@ class DeviceOperations:
             if kind != "setpoint" or model.get("category") != "heating" or model.get("load_type") not in ("fixed_full_load", "duty_cycle", "inverter"):
                 raise ControlPlanError("Interval heating requires a reviewed room Setpoint control")
             values = []
-            for entity in actuator_targets(mapping):
+            for entity in actuator_targets(mapping) if by_mode else ():
+                # Heat at the unit's own setting, or Off. No temperature is chosen or written.
+                state = self.actuator_state(entity)
+                if state.state == "off" and not heat_requested:
+                    record = self.ownership.records.get(device)
+                    relief = suspend_heat or (slot or {}).get('heating_curtailed')
+                    if record and not relief and record.pop('heating_suspended', None):
+                        # A pause ended with no heat wanted: Off is now the scheduled state.
+                        record['mode_commands'] = {entity: 'off'}
+                        await self.save()
+                    return {"state": "commanded", "reason": "The scheduled thermostat is already Off",
+                            "decision": {"kind": "setpoint", "heating": False, "mode": "off"}}
+                if state.state not in ("heat", "off"):
+                    raise ValueError("setpoint execution requires an active Celsius heating thermostat")
+                if not supports_heat_activation(state.attributes):
+                    raise ControlPlanError("The heat pump must offer both Heat and Off to follow scheduled heating")
+                values.append(state.attributes.get("temperature"))
+            for entity in () if by_mode else actuator_targets(mapping):
                 state = self.actuator_state(entity)
                 attrs = state.attributes
                 if entity.startswith("climate."):
@@ -1087,6 +1140,8 @@ class DeviceOperations:
             if len(values) != 1:
                 raise ControlPlanError("Interval heating requires exactly one native control")
             command = {"type": "setpoint", "target_c": values[0]}
+        # Scheduled or room-override heat on a heat pump is a mode, never a target.
+        mode_control = by_mode and interval_heat
         room_relay = command["type"] == "room_relay"
         if room_relay:
             if (kind != "switch_schedule" or command["room_key"] != mapping.get("room_area_id")
@@ -1111,12 +1166,12 @@ class DeviceOperations:
         self.check_targets(device, targets)
         record = self.ownership.records.get(device)
         if suspend_heat:
-            return await self.pause_thermostat(device, options, targets[0])
+            return await self.pause_thermostat(device, options, targets[0], by_mode=by_mode)
         model = next(m for m in models if m["key"] == key)
         charge_setback = (target_c is None and kind == 'setpoint' and slot.get('charge_setback')
             and targets[0].startswith('climate.') and model.get('category') == 'heating'
             and device_planning_path(model) == 'room')
-        if record and (entity := record.get('heating_suspended')):
+        if not mode_control and record and (entity := record.get('heating_suspended')):
             state = self.actuator_state(entity)
             if state.state == 'off':
                 if charge_setback:
@@ -1144,8 +1199,11 @@ class DeviceOperations:
             self.check_room_heat_activation(entity, command['target_c'])
             record = await self.capture(device, options, targets)
             # Heat may start at the saved target, even when the plan will lower it.
-            reactivated = entity in record.get('last_commands', {})
+            reactivated = (record.get('mode_commands', {}).get(entity) == 'heat' if mode_control
+                           else entity in record.get('last_commands', {}))
             await self.command(entity, 'heat', room_activation_target=command['target_c'])
+            if mode_control:
+                record['mode_commands'] = {entity: 'heat'}
             if not self.matches(entity, 'heat'):
                 raise HeatingDeferred('Waiting for the room thermostat to report Heat')
         commanded = dict(record.get("last_commands", {})) if record else {}
@@ -1158,6 +1216,10 @@ class DeviceOperations:
         # suspends control or hands the device back.
         outside = {entity: self.state(entity).state for entity, value in commanded.items()
                    if not self.matches(entity, value)}
+        if mode_control:
+            # The unit's own setting belongs to its user. Only the mode SHS last sent is compared.
+            last = (record or {}).get('mode_commands', {}).get(targets[0])
+            outside = {targets[0]: 'heat'} if last == 'off' and self.matches(targets[0], 'heat') else {}
         values = {}
         demand = None
         water = is_hot_water(model)
@@ -1166,7 +1228,11 @@ class DeviceOperations:
                 raise HotWaterConfigurationError(mapping, key)
             demand = self.watts(mapping["power"])
         if kind == "setpoint":
-            for entity in targets:
+            for entity in targets if mode_control else ():
+                if self.state(entity).state not in ("heat", "off") or self.inputs.temperature_unit() != "°C":
+                    raise ValueError("setpoint execution requires an active Celsius heating thermostat")
+                values[entity] = "heat" if heat_requested else "off"
+            for entity in () if mode_control else targets:
                 state = self.state(entity)
                 if entity.startswith("climate."):
                     if state.state != "heat" or self.inputs.temperature_unit() != "°C":
@@ -1179,7 +1245,8 @@ class DeviceOperations:
                     step, origin = finite(state.attributes.get("step", 1)), finite(state.attributes["min"])
                 values[entity] = rounded_setpoint(command["target_c"], origin, step)
             if target_c is None and ("room_target_c" in command or interval_heat and heat_requested) and self.shed_scheduled_heat(targets[0], self.actuator_state(targets[0])):
-                await self.pause_thermostat(device, options, targets[0], accepted=values[targets[0]])
+                await self.pause_thermostat(device, options, targets[0], by_mode=by_mode,
+                                            accepted=None if mode_control else values[targets[0]])
                 return self.scheduled_heat_limited()
         else:
             if room_relay or (target_c is not None and kind == "switch_schedule" and room_demand is None):
@@ -1213,13 +1280,17 @@ class DeviceOperations:
             _LOGGER.warning("%s: switching back %s, changed outside SHS", device,
                             ", ".join(f"{entity} ({state})" for entity, state in reverted.items()))
         record = await self.capture(device, options, targets)
+        if mode_control:
+            record['mode_commands'] = dict(values)
         for entity, value in values.items():
             await self.command(entity, value)
         record.pop('charge_setback_c', None)
         record.pop('heating_suspended', None)
         record.pop('heating_pause', None)
         await self.save()
-        if kind == "setpoint":
+        if mode_control:
+            decision = {"kind": kind, "heating": heat_requested, "mode": values[targets[0]]}
+        elif kind == "setpoint":
             decision = {"kind": kind, "target_c": sorted(set(values.values())),
                         **({"heating": heat_requested} if interval_heat else {})}
         elif kind == "switch_schedule":

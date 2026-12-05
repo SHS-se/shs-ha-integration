@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 
 from .api_contract import INTEGRATION_VERSION
 from .controller_metrics import ControllerMetrics
-from .device_operations import (DeviceOperations, ControlDeadlineError, ControlObservationError, ControlPlanError, ControlCommandError, PowerHistoryError,
+from .device_operations import (DeviceOperations, heat_pump_by_mode, ControlDeadlineError, ControlObservationError, ControlPlanError, ControlCommandError, PowerHistoryError,
                                 correction_details, HeatingDeferred, PlanChangedError)
 from .heating_overrides import active_heating
 from .native_commands import finite
@@ -424,7 +424,9 @@ class DeviceGateway(DeviceOperations):
             targets = actuator_targets(mapping)
             self.check_targets(owner, targets)
             if cap.get('thermostat'):
-                return await self.pause_thermostat(owner, options, targets[0])
+                model = next((item for item in self.plan['device_models'] if item['key'] == key), {})
+                return await self.pause_thermostat(owner, options, targets[0],
+                                                   by_mode=heat_pump_by_mode(model, mapping))
             if mapping['control_type'] not in ('switch_schedule', 'permit_inhibit'):
                 raise HeatingDeferred('Device no longer offers heating capacity')
             model = next((item for item in self.plan['device_models'] if item['key'] == key), {})

@@ -2237,6 +2237,8 @@ class ShsEnergyConfigPanel extends HTMLElement {
     }
     if (decision.kind === "ev") return decision.charging ? `Charge ${number(decision.current_a)} A` : `Charging off${decision.reason && decision.reason !== "plan requests charging off" ? ` (${decision.reason})` : ""}`;
     if (decision.kind === "pool") return decision.heating ? "Heating on" : `Heating off${Number.isFinite(decision.water_temperature_c) ? ` at ${number(decision.water_temperature_c)} °C` : ""}`;
+    // A room heat pump is switched between Heat and Off; its own temperature setting is not SHS's.
+    if (decision.kind === "setpoint" && decision.mode) return decision.mode === "heat" ? "Heat at its own setting" : "Off";
     if (decision.kind === "setpoint") return `Hold ${(decision.target_c || []).map(number).join("/")} °C`;
     if (decision.kind === "switch_schedule") return decision.on ? "On" : "Off";
     if (decision.kind === "permit_inhibit") return decision.permitted ? "Allowed to run" : "Paused";

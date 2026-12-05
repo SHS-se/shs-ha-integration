@@ -239,3 +239,32 @@ only translate resolved heat demand into actuator instructions. Capacity admissi
 and explicit curtailment still bound physical demand. Missing policy or room
 observation holds existing settings with a device-specific explanation, never a
 fabricated target or baseline write. Expiry/resume reads the current schedule.
+
+User requirement, 5 December 2026: a room heat pump is switched, not set. Until
+this day every `climate` entity on a Setpoint control was driven the same way,
+so an air conditioner had its temperature setting rewritten every time its own
+reading moved, exactly as a floor thermostat does. For a room heating device
+whose load type is Inverter and whose one control is a `climate` entity, heat is
+the unit's Heat mode at the setting chosen on the unit itself and no heat is
+Off. SHS never chooses or writes that unit's temperature setting: not for
+scheduled heat, a room floor, a room override, import relief or making room for
+another room's override. The owner can change the setting on the unit at any
+time and SHS follows it; it is not an outside change to switch back. This
+replaces, for these units only, the 27 November native setting and the
+10 November pause by setpoint. Floor and other resistive thermostats are
+unchanged: they stay in Heat and receive the ambient-following setpoint.
+
+- Heat from Off goes through the existing admitted Heat activation. Off needs no
+  capacity. A pause for the house import limit or for another room's override is
+  Off, and the unit returns to Heat through the same admitted activation.
+- A unit in any other mode (cooling, drying, fan, automatic) is left to its
+  owner and reported; nothing is written. A unit that does not offer both Heat
+  and Off holds its settings and is reported.
+- A mode changed outside SHS while Controlling is switched back and reported,
+  as for every Controlling device.
+- Explicit handover returns the captured mode. It returns a temperature setting
+  only if an earlier version of SHS wrote one; see
+  [control continuity](control-continuity.md).
+- Known limit: a room floor or a room override switches the unit by the room
+  thermometer with the same 0.25 C deadband as a relay. No minimum run or pause
+  is imposed here; the planner states the preference for fewer, longer runs.

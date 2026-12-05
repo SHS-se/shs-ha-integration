@@ -299,9 +299,9 @@ class HeatingOverridesTests(IsolatedAsyncioTestCase):
         self.scheduled_room(slot)
         request = device_intent(OWNER, 'apply', self.plan, slot, configuration_revision=1, policy_revision=1)
         self.assertIsNone((await self.physical.perform({**request, 'headroom_reserved': True}))['error'])
-        self.assertEqual(native.state, 'heat')
-        self.assertLess(native.attributes['temperature'], 17)
-        self.assertEqual(self.calls.count('set_hvac_mode'), 1)
+        # A heat pump's no heat is Off; its setting is not moved (5 December 2026).
+        self.assertEqual((native.state, native.attributes['temperature']), ('off', 22))
+        self.assertEqual(self.calls, ['set_hvac_mode', 'set_temperature', 'set_hvac_mode'])
 
     async def test_explicit_override_preserves_other_modes_and_non_room_equipment(self):
         native, _ = self.scheduled_thermostat(temperature=25, current_temperature=18)

@@ -1136,6 +1136,14 @@ test('selected details append only controller decisions that differ from the pla
     heater: { type: 'setpoint', target_c: 21.4 } } }), /Controller: Hold 21.5 °C/);
   assert.equal(panel._scheduleCommandDetail(heater, { ...current, start: '2026-09-14T10:30:00Z', commands: {
     heater: { type: 'setpoint', target_c: 21.4 } } }), '');
+
+  // A room heat pump is switched by mode; no temperature is shown as SHS's.
+  const heatPump = mode => ({ key: 'pump', mode: 'controlling', execution_status: {
+    slot_start: current.start, decision: { kind: 'setpoint', heating: mode === 'heat', mode } } });
+  const scheduled = { ...current, commands: { pump: { type: 'heating_schedule', heating: true } } };
+  assert.match(panel._scheduleCommandDetail(heatPump('heat'), scheduled), /Controller: Heat at its own setting</);
+  assert.match(panel._scheduleCommandDetail(heatPump('off'), scheduled), /Controller: Off</);
+  assert.doesNotMatch(panel._scheduleCommandDetail(heatPump('off'), scheduled), /°C/);
 });
 
 test('schedule colours follow requested actions independently of device mode and forecast power', () => {
