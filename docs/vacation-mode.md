@@ -24,10 +24,16 @@ switch is off and can be set in any order before switching on.
 
 ## Where it is kept
 
-`shs_core/vacation.py` holds `{revision, enabled, start, end}` in the gateway's
-durable record `vacation`, beside the room heating overrides, so it survives
-restarts and can be changed while the app is not connected. The moments are
-stored in UTC.
+`shs_core/vacation.py` holds `{revision, enabled, start, end, since, away}` in
+the gateway's durable record `vacation`, beside the room heating overrides, so
+it survives restarts and can be changed while the app is not connected. The
+moments are stored in UTC.
+
+`since` is when the switch was last turned on. `away` is the stretches the
+vacation was in force, oldest first, the last dozen: from its start, or from
+when it was switched on if that was later, until its end or the moment it was
+switched off or moved into the future. A record saved before these two existed
+is kept and begins remembering.
 
 ## What the app does with it
 
@@ -46,11 +52,52 @@ stored in UTC.
   them as routine (`shs_core/planning_warnings.py`) and never raises "Planning
   needs attention" for them. A vacation that could not be read is still raised.
 
-## Not built yet
+## A day at home is forecast from days at home
 
-Holding the vacation floors when there is no current plan (owner decision 8 in
-the design). It changes control continuity and is to be written into that
-document, with its tests, in the change that builds it.
+Owner decision, 5 December 2026: "labelling the days away is a good idea so
+that we can avoid undercasting after returning from vacation."
+
+Home Assistant keeps quarter-resolution energy for about ten days
+(`OPTIMISATION_PROFILE_DAYS`), and the base load, every device's profile and
+the hot water's daily energy are learned from that window alone. After a longer
+vacation every quarter in it is an empty house's, so a label by itself is not
+enough: there would be no day at home left to learn from.
+`shs_core/home_days.py` therefore does three things with the record's
+stretches:
+
+- **Labels.** A quarter at home is forecast from quarters at home only, and
+  the age that weights them is counted in time at home: the day before leaving
+  is a day old on the day of coming home.
+- **Remembers.** When a vacation begins, the house's quarters at home from the
+  window are kept in one record (`shs_energy.home_days.<entry>`), shared by
+  every backend's household. It is written while the vacation's first quarters
+  arrive and then left alone. Back at home, each new day replaces the oldest
+  kept one, and after ten days at home the record is emptied.
+- **Leaves the vacation as it was.** A quarter of the plan that is inside the
+  vacation is forecast from the last ten days as they were, exactly as before.
+  A plan that spans the end forecasts an empty house up to it and a household
+  at home after it.
+
+The hot water's daily energy and each device's learned figures are always the
+day-at-home ones. The snapshot's `vacation.away` tells the website the same
+stretches, so it reads its own demand evidence the same way.
+
+A routine note, `home_days_forecast`, says how many days were left out and how
+many are remembered. It never raises "Planning needs attention".
+
+None of this can fail a plan. A record that does not say when the home was
+empty (none yet reported, or one from an older gateway) labels nothing and
+leaves anything remembered untouched. A store that cannot be read or written
+leaves thinner evidence and a log line. A home that has never been on vacation
+is read exactly as before.
+
+## Not built
+
+Holding the vacation floors when there is no current plan (decision 8 in the
+design). The owner's answer on 5 December 2026 was that planning continues
+through a vacation, which it does, so it is not being built (decision 14).
+[Control continuity](control-continuity.md) is unchanged: an outage longer
+than a plan holds the last setting sent.
 
 ## A note for tests and scripts
 

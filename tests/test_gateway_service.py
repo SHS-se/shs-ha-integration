@@ -88,14 +88,16 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         await self.activate()
         models = self.coordinator.optimisation_plan['device_models']
         self.assertEqual((await self.call('synchronize', {'models': models}))['vacation'],
-            {'revision': 0, 'enabled': False, 'start': None, 'end': None})
+            {'revision': 0, 'enabled': False, 'start': None, 'end': None, 'since': None, 'away': []})
         after = await self.call('updates', {'after': {'receipts': 0, 'requests': 0, 'heating': 0, 'heating_capacity': 0}})
         # Changed without the app: the record is local to Home Assistant.
         await self.service.change_vacation('enabled', True)
         woken = await self.call('updates', {'after': after})
         self.assertEqual(woken['heating'], after['heating'] + 1)
-        self.assertEqual((await self.call('synchronize', {'models': models}))['vacation'],
-            {'revision': 1, 'enabled': True, 'start': None, 'end': None})
+        on = (await self.call('synchronize', {'models': models}))['vacation']
+        # The app is told when it was switched on, to know which quarters are an empty house's.
+        self.assertIsNotNone(on.pop('since'))
+        self.assertEqual(on, {'revision': 1, 'enabled': True, 'start': None, 'end': None, 'away': []})
         reopened = VacationMode(GatewayRecord(self.stream, 'vacation'), lambda: None)
         await reopened.load()
         self.addCleanup(reopened.close)

@@ -310,6 +310,11 @@ class Household:
         # sent to this backend was made under (docs/vacation-mode.md).
         self.vacation: dict[str, Any] | None = None
         self.vacation_submitted = 'off'
+        # The quarters at home that Home Assistant has since forgotten. A host
+        # gives every backend the house's one keeper; without one they are kept
+        # only until a restart.
+        from .home_days import HomeDays
+        self._home_days = getattr(ports, 'home_days', None) or HomeDays()
         # The most each energy counter's equipment can draw, W, and the newest
         # catch-up whose stall may reach back past the quarters just read.
         self._counter_bounds_w: dict[str, float] = {}
@@ -3245,6 +3250,26 @@ class Household:
             for key, statistic_id in statistic_by_key.items()
         })
 
+    @staticmethod
+    def _home_days_note(home_days, vacation_slots):
+        """Say which days the forecast for a day at home was learned from."""
+        if not home_days or not (home_days.left_out or home_days.remembered) or all(vacation_slots):
+            return []
+        days = lambda quarters: f"{quarters / 96:.1f}".rstrip("0").rstrip(".")
+        parts = []
+        if home_days.left_out:
+            parts.append(f"{days(home_days.left_out)} days measured during the vacation are left out of them")
+        if home_days.remembered:
+            parts.append(f"{days(home_days.remembered)} days at home from before it are remembered "
+                         "until new days at home replace them")
+        return [planning_warning(
+            "home_days_forecast", "home",
+            "Base load, device profiles and hot water for the days at home are forecast from days at home, "
+            "not from the empty house.",
+            "; ".join(parts).capitalize() + ".",
+            evidence={"vacation_quarters_left_out": home_days.left_out,
+                      "remembered_quarters": home_days.remembered})]
+
     async def _planning_actual_quarters(self, entities_by_category, devices, start, end):
         """Read the model's energy evidence once, without display-only SOC."""
         categories = {key: list(values) for key, values in entities_by_category.items()}
@@ -3558,15 +3583,30 @@ class Household:
         learned_draws = await self.ports.electrical_device_draws(control_mappings)
         device_profile_actuals = attributed_device_quarters(device_profile_actuals, learned_draws,
                                                              profile_start, profile_end)
+        # A day at home is forecast from days at home; a quarter inside a vacation
+        # from the house as it has been (home_days.py, docs/vacation-mode.md).
+        from .vacation import vacation_active
+        try:
+            home_days = await self._home_days.evidence(
+                profile_actuals, device_profile_actuals, self.vacation, captured, OPTIMISATION_PROFILE_DAYS)
+        except Exception:  # noqa: BLE001 - a label that cannot be worked out never fails a plan
+            _LOGGER.exception("The days at home could not be told apart; forecasting from the last days as they were")
+            home_days = None
+        vacation_slots = [vacation_active(self.vacation, start) for start in horizon] if home_days else []
+        home_actuals, home_device_actuals = (
+            (home_days.totals, home_days.devices) if home_days else (profile_actuals, device_profile_actuals))
+        elapsed_days = home_days.elapsed_days if home_days else None
         room_on_power = await capture_room_on_power(self.ports.history, devices, control_mappings,
             profile_start, profile_end,
             learned_draws=learned_draws)
         electrical_bounds = await self.ports.electrical_power_bounds(control_mappings)
         device_models, degraded_devices = build_device_models(
             devices,
-            device_profile_actuals,
+            home_device_actuals,
             horizon,
             control_mappings,
+            elapsed_days=elapsed_days,
+            vacation_slots=(device_profile_actuals, vacation_slots) if any(vacation_slots) else None,
             mapped_power_w=self._mapped_power_w,
             pool_power_w=electrical_bounds,
             room_on_power=room_on_power,
@@ -3609,20 +3649,29 @@ class Household:
         modelled_device_keys = tuple(
             str(model["key"]) for model in device_models
         )
+        current_residual_w = self._current_base_load_w(device_models, control_mappings)
         base_load = build_base_load_model(
-            profile_actuals,
+            home_actuals,
             str(self.ports.home().timezone),
-            device_slots=device_profile_actuals,
+            device_slots=home_device_actuals,
             modelled_device_keys=modelled_device_keys,
             minimum_samples=2,
             now=captured,
-            current_residual_w=self._current_base_load_w(device_models, control_mappings),
+            current_residual_w=current_residual_w,
+            elapsed_days=elapsed_days,
         )
         self.optimisation_warnings = merge_warnings(base_load["planning_warnings"], incomplete_warnings,
+            self._home_days_note(home_days, vacation_slots),
             *[model.get("planning_warnings",[]) for model in device_models])
         if self.optimisation_warnings:
             _LOGGER.info("Planning evidence: %s", self.optimisation_warnings)
         profiles = base_load["by_weekday"]
+        # Quarters inside the vacation: the last ten days as they were.
+        vacation_profiles = build_base_load_model(
+            profile_actuals, str(self.ports.home().timezone), device_slots=device_profile_actuals,
+            modelled_device_keys=modelled_device_keys, minimum_samples=2, now=captured,
+            current_residual_w=current_residual_w,
+        )["by_weekday"] if any(vacation_slots) else None
 
         services, service_samples, ev_battery = self._build_services(
             options,
@@ -3691,13 +3740,14 @@ class Household:
 
         slots: list[dict[str, Any]] = []
         price_gap = False
-        for start in horizon:
+        for index, start in enumerate(horizon):
             if start not in pv:
                 raise OptimisationInputError(
                     f"PV forecast missing {start.isoformat()}"
                 )
             local = start.astimezone(self.ports.home().timezone)
-            bucket = profiles[local.weekday()][local.hour * 4 + local.minute // 15]
+            bucket = (vacation_profiles if vacation_profiles and vacation_slots[index] else profiles)[
+                local.weekday()][local.hour * 4 + local.minute // 15]
             supplier_import = import_prices.get(start)
             supplier_export = export_prices.get(start)
             grid = grid_slots.get(start)
@@ -3945,6 +3995,11 @@ class Household:
             snapshot["measurement_issues"] = measurement_issues
         from .vacation import snapshot_value
         vacation = snapshot_value(self.vacation)
+        if vacation is not None and home_days:
+            # When the home was empty, so the website reads its own evidence the same way.
+            # Its evidence reaches back four weeks; older stretches say nothing to it.
+            vacation["away"] = [[start.isoformat(), end.isoformat()] for start, end in home_days.spans
+                                if end >= captured - timedelta(days=40)]
         if vacation is not None:
             # The household's own statement; the planner reads it and decides what it means.
             snapshot["vacation"] = vacation

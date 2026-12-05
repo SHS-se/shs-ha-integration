@@ -742,8 +742,16 @@ def build_device_models(
     room_on_power: dict[str, OnPowerEvidence],
     local_tz: tzinfo,
     boiler_running_power_w: dict[str, float] | None = None,
+    elapsed_days: Callable[[datetime, datetime], float] | None = None,
+    vacation_slots: tuple[list[dict[str, Any]], list[bool]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
     """Build control models independently of historical profile readiness.
+
+    After a vacation ``device_actuals`` is the quarters at home and
+    ``elapsed_days`` how they age (home_days.py). ``vacation_slots`` is then
+    the last ten days as they were and which quarters of the horizon are inside
+    the vacation: those are forecast from the house as it has been, the rest
+    from the days at home.
 
     Every device is inspected before anything is raised, so a multi-device
     setup is not repaired one rediscovered failure at a time.
@@ -774,7 +782,7 @@ def build_device_models(
             continue
         empirical = build_device_load_model(
             device_actuals, device["key"], str(local_tz),
-            minimum_samples=2, allow_partial=True,
+            minimum_samples=2, allow_partial=True, elapsed_days=elapsed_days,
         )
         device["profile_status"] = (
             "ready" if empirical["method"] == "pooled_shape_weekday_level_v1"
@@ -824,6 +832,7 @@ def build_device_models(
             "profile": empirical["method"],
             "daily_energy_kwh_by_weekday": boiler_daily_energy_forecast(
                 device_actuals, device["key"], str(local_tz), horizon[0], empirical["by_weekday"],
+                elapsed_days,
             ) if path == "boiler" else {
                 weekday: sum(profile) / 4_000
                 for weekday, profile in empirical["by_weekday"].items()
@@ -848,10 +857,15 @@ def build_device_models(
                 evidence={"observations": empirical["sample_count"]},
             ))
         device["planning_warnings"] = warnings
+        away = vacation_slots[1] if vacation_slots is not None and any(vacation_slots[1]) else None
+        as_it_was = build_device_load_model(
+            vacation_slots[0], device["key"], str(local_tz), minimum_samples=2, allow_partial=True,
+        )["by_weekday"] if away else None
         forecast_w: list[float] = []
-        for start in horizon:
+        for index, start in enumerate(horizon):
             local = start.astimezone(local_tz)
-            forecast_w.append(empirical["by_weekday"][local.weekday()][
+            profile = as_it_was if away and away[index] else empirical["by_weekday"]
+            forecast_w.append(profile[local.weekday()][
                 local.hour * 4 + local.minute // 15
             ])
         model = {

@@ -607,6 +607,7 @@ def _pooled_weekday_series(
     label: str,
     quiet_threshold_w: float = 25.0,
     current_residual_w: float | None = None,
+    elapsed_days: Callable[[datetime, datetime], float] | None = None,
 ) -> dict[str, Any]:
     """Pool a quarter-of-day shape, then let each weekday depart from it.
 
@@ -627,12 +628,15 @@ def _pooled_weekday_series(
     real reason: a weighted median suits residual base load, while a device
     needs a trimmed mean, since a median turns an intermittent thermostat into
     zero for most quarters.
+
+    ``elapsed_days`` says how old an observation is. Evidence for a day at home
+    ages only while the household is at home (home_days.py); without it the
+    age is the time on the clock.
     """
     def weight_of(local: datetime) -> float:
-        age_days = max(
-            0.0,
-            (reference - local.astimezone(timezone.utc)).total_seconds() / 86_400,
-        )
+        when = local.astimezone(timezone.utc)
+        age_days = max(0.0, elapsed_days(when, reference) if elapsed_days is not None
+                       else (reference - when).total_seconds() / 86_400)
         return 0.5 ** (age_days / BASE_LOAD_RECENCY_HALFLIFE_DAYS)
 
     # 1. The shared quarter-of-day shape, learned from every day in the window.
@@ -747,6 +751,7 @@ def build_base_load_model(
     minimum_samples: int = 3,
     now: datetime | None = None,
     current_residual_w: float | None = None,
+    elapsed_days: Callable[[datetime, datetime], float] | None = None,
 ) -> dict[str, Any]:
     """Forecast residual base load per weekday and quarter.
 
@@ -833,6 +838,7 @@ def build_base_load_model(
         minimum_samples=minimum_samples,
         label="base-load profile",
         current_residual_w=current_residual_w,
+        elapsed_days=elapsed_days,
     )
     shape = fitted["shape"]
     level = fitted["level"]
@@ -897,6 +903,7 @@ def build_device_load_model(
     minimum_samples: int = 2,
     now: datetime | None = None,
     allow_partial: bool = False,
+    elapsed_days: Callable[[datetime, datetime], float] | None = None,
 ) -> dict[str, Any]:
     """Learn one device's expected-power profile per weekday and quarter.
 
@@ -972,7 +979,7 @@ def build_device_load_model(
         )
     fitted = _pooled_weekday_series(
         observations, reference=reference, centre=_weighted_trimmed_mean,
-        minimum_samples=minimum_samples, label=device_key,
+        minimum_samples=minimum_samples, label=device_key, elapsed_days=elapsed_days,
     )
     shape = fitted["shape"]
     level = fitted["level"]
@@ -1021,7 +1028,7 @@ def service_daily_energy(
     return totals
 
 
-def boiler_daily_energy_forecast(device_slots, key, timezone_name, reference, profiles):
+def boiler_daily_energy_forecast(device_slots, key, timezone_name, reference, profiles, elapsed_days=None):
     """Calibrate daily kWh from complete days, preserving weekday differences.
 
     Trimming a sparse quarter-hour profile can remove most thermostat bursts.
@@ -1044,7 +1051,9 @@ def boiler_daily_energy_forecast(device_slots, key, timezone_name, reference, pr
         hours = (end.astimezone(timezone.utc) - start.astimezone(timezone.utc)).total_seconds() / 3600
         if end > reference or len(quarters) != round(hours * 4):
             continue
-        weight = 0.5 ** (max(0, (reference - end).total_seconds()) / 86400 / BASE_LOAD_RECENCY_HALFLIFE_DAYS)
+        age_days = (elapsed_days(end.astimezone(timezone.utc), reference) if elapsed_days is not None
+                    else max(0, (reference - end).total_seconds()) / 86400)
+        weight = 0.5 ** (age_days / BASE_LOAD_RECENCY_HALFLIFE_DAYS)
         samples.append((day.weekday(), sum(quarters.values()), weight))
     if not samples:
         return {day: sum(profile) / 4000 for day, profile in profiles.items()}

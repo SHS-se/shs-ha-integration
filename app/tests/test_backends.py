@@ -280,6 +280,26 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
         h.async_optimisation_push.assert_not_awaited()
         observer.async_optimisation_push.assert_awaited_once_with(force_plan=True)
 
+    async def test_the_house_keeps_its_days_at_home_in_one_record_whichever_backends_plan_it(self):
+        """The quarters at home Home Assistant forgets during a vacation survive a restart (home_days.py)."""
+        from datetime import datetime, timedelta, timezone
+        from shs_core.home_days import HomeDays
+        import inspect
+        left=datetime(2026,11,2,8,tzinfo=timezone.utc)
+        on={'revision':1,'enabled':True,'start':None,'end':(left+timedelta(days=21)).isoformat(),
+            'since':left.isoformat(),'away':[]}
+        totals=[{'start':(left-timedelta(minutes=15*n)).isoformat(),'total_load_kwh':.25} for n in range(1,97)]
+        devices=[{'start':row['start'],'device_energy_kwh':{'heater':.1}} for row in totals]
+        path=self.root/'stores/shs_energy.home_days.home'
+        await HomeDays(RecordStore(path)).evidence(totals,devices,on,left+timedelta(hours=1),10)
+        late=left+timedelta(days=20)
+        found=await HomeDays(RecordStore(path)).evidence([],[],on,late,10)
+        self.assertEqual((len(found.totals),len(found.devices),found.remembered),(96,96,96))
+        self.assertEqual(found.devices[0]['device_energy_kwh'],{'heater':.1})
+        # Every backend's household is given the same keeper.
+        start=inspect.getsource(AppEngine)
+        self.assertIn("ports = replace(ports, home_days=HomeDays(record('home_days.')))",start)
+
     def vacation_engine(self, **households):
         engine=AppEngine.__new__(AppEngine)
         engine.households=households

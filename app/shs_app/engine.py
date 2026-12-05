@@ -29,6 +29,7 @@ from shs_core.resource_profiling import process_resources
 from shs_core.runtime_projection import runtime_projection
 from .retention import RecentVerification
 from shs_core.verification_storage import VerificationStorage
+from shs_core.home_days import HomeDays
 from shs_core.vacation import planning_key
 
 from .gateway_client import GatewayClient, GatewayDisconnected
@@ -253,6 +254,8 @@ class AppEngine:
             store = RecordStore(stores/f'shs_energy.{prefix}{entry}')
             self.record_stores.append(store)
             return store
+        # One keeper of the days at home for the house, whichever backends plan it.
+        ports = replace(ports, home_days=HomeDays(record('home_days.')))
         async def refuse_admission(*_args):
             raise GatewayConflict('An observing backend cannot change physical admission')
         for environment, cloud_credentials in self.backends.data['credentials'].items():

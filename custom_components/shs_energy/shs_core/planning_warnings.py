@@ -9,6 +9,8 @@ ROUTINE_LEARNING_CODES = frozenset({
     'house_limit_from_plan',
     # A vacation the household set (docs/vacation-mode.md): what the plan does for it is said, not raised.
     'vacation_mode', 'vacation_hot_water',
+    # Which days a forecast for a day at home was learned from (home_days.py).
+    'home_days_forecast',
 })
 
 

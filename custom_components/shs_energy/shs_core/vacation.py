@@ -3,11 +3,19 @@
 The record is the household's own statement that the home is empty between two
 moments. The planner makes the schedule from it; nothing here chooses a
 temperature or writes to a device.
+
+It also remembers when the home was empty: `away` is the stretches that vacation
+mode was in force, oldest first, and `since` is when the switch was last turned
+on. Forecasts for a day at home are learned from days at home (home_days.py).
 """
 import asyncio
 from datetime import datetime, timezone
 
 FIELDS = ('enabled', 'start', 'end')
+# What the record held before it remembered when the home was empty.
+FIRST_KEYS = {'revision', *FIELDS}
+# Stretches kept. Only the last few weeks are ever read; a dozen is years of holidays.
+AWAY_KEPT = 12
 
 
 def utcnow():
@@ -15,7 +23,7 @@ def utcnow():
 
 
 def empty():
-    return dict(revision=0, enabled=False, start=None, end=None)
+    return dict(revision=0, enabled=False, start=None, end=None, since=None, away=[])
 
 
 def moment(value):
@@ -35,6 +43,22 @@ def vacation_active(value, now):
         return False
     start, end = moment(value.get('start')), moment(value.get('end'))
     return (start is None or start <= now) and (end is None or now < end)
+
+
+def began(value):
+    """When the vacation in the record began: its start, or the moment it was switched on if that was later."""
+    if not isinstance(value, dict):
+        return None
+    return max((at for at in (moment(value.get('start')), moment(value.get('since'))) if at is not None), default=None)
+
+
+def closed(value, until):
+    """The record's stretches away with the vacation in force ended at `until`."""
+    away = [list(pair) for pair in value.get('away') or []]
+    begin = began(value)
+    if begin is not None and begin < until:
+        away.append([begin.astimezone(timezone.utc).isoformat(), until.astimezone(timezone.utc).isoformat()])
+    return away[-AWAY_KEPT:]
 
 
 def snapshot_value(value):
@@ -61,7 +85,10 @@ class VacationMode:
 
     async def load(self):
         saved = await self.store.async_load()
-        if isinstance(saved, dict) and set(saved) == set(empty()):
+        if isinstance(saved, dict) and set(saved) == FIRST_KEYS:
+            # Written before the record remembered when the home was empty.
+            saved = {**saved, 'since': None, 'away': []}
+        if isinstance(saved, dict) and set(saved) == set(empty()) and isinstance(saved['away'], list):
             self.value = saved
         await self.elapse()
 
@@ -101,7 +128,8 @@ class VacationMode:
         async with self.lock:
             end = moment(self.value['end'])
             if self.value['enabled'] and end is not None and end <= self.now():
-                new = {**self.value, 'enabled': False, 'revision': self.value['revision'] + 1}
+                new = {**self.value, 'enabled': False, 'since': None, 'away': closed(self.value, end),
+                       'revision': self.value['revision'] + 1}
                 await self.store.async_save(new)
                 self.value = new
             self.schedule()
@@ -112,11 +140,14 @@ class VacationMode:
         if field not in FIELDS:
             raise ValueError('Invalid vacation control')
         async with self.lock:
+            now = self.now()
             new = dict(self.value)
             if field == 'enabled':
                 if type(value) is not bool:
                     raise ValueError('Vacation mode is on or off')
                 new['enabled'] = value
+                if value != self.value['enabled']:
+                    new['since'] = now.astimezone(timezone.utc).isoformat() if value else None
             else:
                 if value is not None and moment(value) is None:
                     raise ValueError('Enter a date and time')
@@ -125,12 +156,15 @@ class VacationMode:
             if new['enabled']:
                 # Only a vacation that is switched on has to make sense; the moments of
                 # an earlier one stay as they were until the next is set.
-                if end is not None and end <= self.now():
+                if end is not None and end <= now:
                     raise ValueError('Set a vacation end in the future before switching vacation mode on')
                 if start is not None and end is not None and end <= start:
                     raise ValueError('The vacation must end after it starts')
             if {key: new[key] for key in FIELDS} == {key: self.value[key] for key in FIELDS}:
                 return self.value
+            if vacation_active(self.value, now) and not vacation_active(new, now):
+                # The home was empty until this moment, however the vacation was ended.
+                new['away'] = closed(self.value, now)
             new['revision'] = self.value['revision'] + 1
             await self.store.async_save(new)
             self.value = new

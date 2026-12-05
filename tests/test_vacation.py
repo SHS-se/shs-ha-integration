@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import unittest
 
 sys.path.append(str(Path(__file__).parents[1] / 'custom_components' / 'shs_energy'))
-from shs_core.vacation import VacationMode, empty, moment, planning_key, snapshot_value, vacation_active
+from shs_core.vacation import AWAY_KEPT, VacationMode, began, empty, moment, planning_key, snapshot_value, vacation_active
 from test_execution_mode_select import load_adapter
 
 NOW = datetime(2026, 12, 20, 9, 0, tzinfo=timezone.utc)
@@ -86,6 +86,62 @@ class RecordTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(record.value['enabled'])
         self.assertEqual(record.value['revision'], 5)
         self.assertEqual(store.value, record.value)
+
+    async def test_it_remembers_when_the_home_was_empty(self):
+        """Forecasts for a day at home are learned from days at home (home_days.py)."""
+        # Start set for yesterday, switched on now: empty from now.
+        await self.record.change('start', iso(-24))
+        await self.record.change('end', iso(72))
+        await self.record.change('enabled', True)
+        self.assertEqual((self.record.value['since'], self.record.value['away']), (iso(0), []))
+        self.assertEqual(began(self.record.value), NOW)
+        # Home early: it ended when it was switched off.
+        self.now = NOW + timedelta(hours=30)
+        await self.record.change('enabled', False)
+        self.assertEqual((self.record.value['since'], self.record.value['away']), (None, [[iso(0), iso(30)]]))
+        # The next one runs to its end.
+        await self.record.change('start', iso(48))
+        await self.record.change('end', iso(96))
+        await self.record.change('enabled', True)
+        self.now = NOW + timedelta(hours=97)
+        await self.record.elapse()
+        self.assertEqual(self.record.value['away'], [[iso(0), iso(30)], [iso(48), iso(96)]])
+        self.assertIsNone(self.record.value['since'])
+
+    async def test_a_vacation_that_never_began_emptied_nothing(self):
+        await self.record.change('start', iso(24))
+        await self.record.change('end', iso(72))
+        await self.record.change('enabled', True)
+        await self.record.change('enabled', False)
+        self.assertEqual(self.record.value['away'], [])
+        # Moved into the future while in force: empty until the moment it was moved.
+        await self.record.change('start', iso(-1))
+        await self.record.change('enabled', True)
+        self.now = NOW + timedelta(hours=5)
+        await self.record.change('start', iso(24))
+        self.assertEqual(self.record.value['away'], [[iso(0), iso(5)]])
+        self.assertFalse(self.record.active)
+
+    async def test_only_the_last_dozen_stretches_are_kept(self):
+        for index in range(AWAY_KEPT + 3):
+            self.now = NOW + timedelta(days=index)
+            await self.record.change('enabled', True)
+            self.now += timedelta(hours=1)
+            await self.record.change('enabled', False)
+        self.assertEqual(len(self.record.value['away']), AWAY_KEPT)
+        self.assertEqual(self.record.value['away'][-1][1], (NOW + timedelta(days=AWAY_KEPT + 2, hours=1)).isoformat())
+
+    async def test_a_record_saved_before_it_remembered_is_kept_and_begins_remembering(self):
+        store = Store({'revision': 4, 'enabled': True, 'start': iso(-48), 'end': iso(24)})
+        record = VacationMode(store, self.changed, now=lambda: self.now)
+        await record.load()
+        self.addCleanup(record.close)
+        self.assertTrue(record.active)
+        self.assertEqual((record.value['since'], record.value['away'], store.saves), (None, [], 0))
+        self.now = NOW + timedelta(hours=25)
+        await record.elapse()
+        # Nothing says when it was switched on, so it is taken at its word: from its start.
+        self.assertEqual(record.value['away'], [[iso(-48), iso(24)]])
 
     async def test_a_vacation_that_cannot_be_meant_is_refused_and_nothing_is_saved(self):
         await self.record.change('start', iso(48))

@@ -81,3 +81,6 @@ class HouseholdPorts:
     # Each room's further thermometers (room_thermometers, "further"). A host
     # that keeps none reads every room from its own sensor alone, as before.
     room_thermometer_groups: Callable[[], dict] = dict
+    # The house's keeper of the quarters at home that Home Assistant has since
+    # forgotten (home_days.HomeDays). A host that gives none keeps them in memory.
+    home_days: Any = None
