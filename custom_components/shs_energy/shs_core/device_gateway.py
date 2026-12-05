@@ -95,6 +95,13 @@ class DeviceGateway(DeviceOperations):
         self.heating_needs_capacity = False
 
     def before_external_command(self, device, *, entity, value):
+        thermostat_target = (self.intent.operation in ('apply', 'heat') and entity.startswith('climate.')
+                             and isinstance(value, float) and self.capacity is not None)
+        # A lower native target adds no demand, including while other room
+        # overrides reserve capacity. Use the same live/pending-write proof as
+        # the final native dispatcher; permission checks still run normally.
+        if thermostat_target and self.capacity.lowers_heating_target(entity, value):
+            return True
         if not self.local_obligation and self.intent.operation == 'heat':
             try:
                 if self.external_ready(device, entity=entity, value=value, priority=True):
@@ -104,12 +111,8 @@ class DeviceGateway(DeviceOperations):
             self.heating_needs_capacity = True
             self.device_deadline('heating_capacity', datetime.now(timezone.utc) + timedelta(seconds=5))
             raise HeatingDeferred('Making room for the heating override')
-        thermostat_target = (self.intent.operation == 'apply' and entity.startswith('climate.')
-                             and isinstance(value, float) and self.capacity is not None)
         ev_spare = (self.intent.operation == 'apply' and device == 'ev' and isinstance(value, float)
                     and value > finite(self.intent.parameters['current_a']))
-        if thermostat_target and self.capacity.lowers_heating_target(entity, value):
-            return True
         if self.capacity is None and not self.local_obligation and not self.intent.headroom_reserved:
             self.reservation_required = True
             self.device_deadline("battery_headroom", datetime.now(timezone.utc)+timedelta(seconds=5))

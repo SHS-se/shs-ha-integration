@@ -144,3 +144,57 @@ class RoomFloorExecutionTests(IsolatedAsyncioTestCase):
         self.states['sensor.room'].state = '20'
         self.assertIsNone((await self.apply())['error'])
         self.assertEqual(self.states['switch.heater'].state, 'on')
+
+    async def test_simultaneous_overrides_reduce_preheat_while_increases_wait_for_capacity(self):
+        from copy import deepcopy
+        self.configure()
+        self.states['sensor.room'].state = '22'
+        self.states['climate.heater'].attributes['temperature'] = 26
+        self.slot['device_commands']['heater']['heating'] = True
+        second = 'device:second'
+        self.options['rooms']['room-b'] = {'temperature_entity_id':'sensor.other'}
+        self.options['device_control_mappings']['second'] = {
+            **deepcopy(self.options['device_control_mappings']['heater']),
+            'room_area_id':'room-b', 'temperature_entity_id':'sensor.other',
+            'actuator_entity_ids':['climate.second']}
+        self.options['device_modes']['second'] = 'controlling'
+        self.models.append({'key':'second','category':'heating','control_type':'setpoint','load_type':'fixed_full_load'})
+        self.states['sensor.other'] = State(16, unit_of_measurement='°C')
+        self.states['climate.second'] = State('heat', temperature=17, current_temperature=19,
+            min_temp=5, max_temp=35, target_temp_step=.5, hvac_modes=['off','heat'])
+        self.physical.external_ready = Mock(return_value=False)
+        self.capacity.lowers_heating_target.side_effect = lambda entity, value: (
+            self.states[entity].state == 'heat' and value <= self.states[entity].attributes['temperature'])
+        for room, bindings in [('room-a',{OWNER:['climate.heater']}),('room-b',{second:['climate.second']})]:
+            await self.book.change({'owner':'room:'+room,'field':'target','value':18}, self.options,
+                (bindings,None,None), set())
+        lower = active_heating(self.book.value, self.options, OWNER, self.clock)
+        result = await self.physical.perform(self.intent('heat', lower))
+        self.assertIsNone(result['error'], result)
+        self.assertFalse(result['result']['decision']['heating'])
+        self.assertLess(self.states['climate.heater'].attributes['temperature'], 22)
+        self.physical.external_ready.assert_not_called()
+        self.capacity.make_heating_room.assert_not_awaited()
+
+        higher = active_heating(self.book.value, self.options, second, self.clock)
+        request = device_intent(second,'heat',self.plan,self.slot,configuration_revision=1,
+            policy_revision=1,heating=higher)
+        result = await self.physical.perform(request)
+        self.assertEqual(result['error']['kind'], 'heating')
+        self.assertEqual(self.states['climate.second'].attributes['temperature'], 17)
+        self.capacity.make_heating_room.assert_awaited_once()
+
+    async def test_relay_override_stops_preheat_without_import_capacity(self):
+        self.configure('switch_schedule')
+        self.states['switch.heater'].state = 'on'
+        self.states['sensor.room'].state = '22'
+        self.slot['device_commands']['heater']['on_seconds'] = 900
+        self.physical.external_ready = Mock(return_value=False)
+        await self.book.change({'owner':'room:room-a','field':'target','value':18}, self.options,
+            ({OWNER:['switch.heater','sensor.room']},None,None), set())
+        manual = active_heating(self.book.value, self.options, OWNER, self.clock)
+        result = await self.physical.perform(self.intent('heat',manual))
+        self.assertIsNone(result['error'],result)
+        self.assertEqual(self.states['switch.heater'].state,'off')
+        self.physical.external_ready.assert_not_called()
+        self.capacity.make_heating_room.assert_not_awaited()
