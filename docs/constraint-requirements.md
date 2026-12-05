@@ -304,3 +304,26 @@ are not clipped to the manual editor's domain or the equipment's target grid.
 Missing or malformed room instructions/readings hold that room's last settings
 and report the existing actionable notice; other rooms continue. Restarts and
 source gaps do not change release or continuity behavior.
+
+## Inverter heating runs — 5 December 2026
+
+The owner subsequently required inverter air conditioners to follow planned
+heating runs and ramp down naturally, without the app interrupting them with
+the small room deadband. For a reviewed inverter climate control, economic ON
+therefore requests Heat throughout the interval, even above the finite room
+target. The unit regulates at its own setting; SHS writes neither temperature
+nor fan speed. This supersedes finite-target regulation of economic ON for
+these units only. Resistive members still maintain the finite room goal.
+
+Economic OFF still maintains the configured room floor with the existing
+0.25 °C latch. Explicit timed room overrides replace the schedule and keep
+their target latch. Import relief and override capacity pauses still suspend
+Heat, with normal admission on resumption. Missing policy/readings, release
+and Verification retain the existing continuity contract.
+
+Both learned and ordinary inverter projections follow this same demand.
+Finite goal inference applies only to resistive members; inverter-only rooms
+publish their configured floor as the numeric room target. Retained inverter
+ON instructions remain runs even if their previous plan carried a higher goal.
+When rolling out this change, update the app before publishing the planner's
+floor-valued inverter targets; an old app would still thermostat those targets.

@@ -1061,6 +1061,10 @@ class DeviceOperations:
                     else native.attributes.get('hvac_action') == 'heating')
         command = slot_command(slot, key) if target_c is None else {}
         economic = command.get('heating') is True or command.get('on_seconds') == 900
+        if economic and heat_pump_by_mode(model, mapping):
+            # A planned inverter run stays in Heat at the unit's own setting.
+            # Floors and explicit overrides still use the room thermostat below.
+            return not bool((slot or {}).get('heating_curtailed'))
         return requested_heat(temperature, target_c if policy is None else policy.target_c,
             economic=economic, floor=policy.floor_c if policy else None, previous=previous,
             curtailed=bool((slot or {}).get('heating_curtailed')))

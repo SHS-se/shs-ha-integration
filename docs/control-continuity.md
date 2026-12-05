@@ -284,3 +284,13 @@ current slot. Capacity restoration tests this same room demand, including floor
 heat in an economic OFF slot. No restart, missing plan, missing reading or
 Verification transition gains permission to write or release equipment.
 The Heat/Off-only inverter rule and admitted activation remain unchanged.
+
+### 5 December 2026 — uninterrupted planned inverter runs
+
+The owner subsequently required planned inverter Heat runs to continue above
+the room target so the unit can modulate naturally. This replaces finite-goal
+regulation only for economic ON on reviewed inverter climate controls. OFF-slot
+floor control, explicit timed override targets, capacity pauses and admission
+are unchanged. Required current policy and observations are still checked
+before resolving demand; gaps and faults still hold settings. The same demand
+resolver serves execution, Verification and capacity restoration.

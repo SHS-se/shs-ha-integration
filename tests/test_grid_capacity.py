@@ -34,12 +34,20 @@ class LiveImportTests(unittest.IsolatedAsyncioTestCase):
     asyncSetUp = metadata.MetadataTests.asyncSetUp
 
     async def test_a_curtailed_economic_off_room_resumes_its_floor_when_capacity_returns(self):
-        owner, entity = 'device:room', 'switch.room'
+        await self.check_curtailed_room_resumes(inverter=False)
+
+    async def test_a_curtailed_inverter_run_resumes_above_its_room_goal_when_capacity_returns(self):
+        await self.check_curtailed_room_resumes(inverter=True)
+
+    async def check_curtailed_room_resumes(self, *, inverter):
+        owner, entity = 'device:room', 'climate.room' if inverter else 'switch.room'
+        control_type = 'setpoint' if inverter else 'switch_schedule'
+        command = {'type':'heating_schedule','heating':True} if inverter else {'type':'switch_schedule','on_seconds':0}
         options = {'rooms':{'room-a':{'temperature_entity_id':'sensor.room'}},
-            'device_control_mappings':{'room':{'room_area_id':'room-a','control_type':'switch_schedule',
+            'device_control_mappings':{'room':{'room_area_id':'room-a','control_type':control_type,
                 'actuator_entity_ids':[entity]}}}
         self.rows[entity] = {'state':'off','attributes':{}}
-        self.rows['sensor.room'] = {'state':'17','attributes':{'unit_of_measurement':'°C'}}
+        self.rows['sensor.room'] = {'state':'27' if inverter else '17','attributes':{'unit_of_measurement':'°C'}}
         def read(entity):
             row = self.rows.get(entity)
             return SimpleNamespace(state=row['state'],attributes=row['attributes']) if row else None
@@ -49,13 +57,13 @@ class LiveImportTests(unittest.IsolatedAsyncioTestCase):
         physical.controlled_room_temperature = DeviceOperations.controlled_room_temperature.__get__(physical)
         physical.room_heat_request = DeviceOperations.room_heat_request.__get__(physical)
         physical.active_options = options
-        physical.plan = {'device_models':[{'key':'room','category':'heating','control_type':'switch_schedule',
-            'load_type':'fixed_full_load'}], 'room_members':{'room-a':['room']}}
+        physical.plan = {'device_models':[{'key':'room','category':'heating','control_type':control_type,
+            'load_type':'inverter' if inverter else 'fixed_full_load'}], 'room_members':{'room-a':['room']}}
         physical.slot = {'start':datetime.now(timezone.utc).isoformat(),
-            'device_commands':{'room':{'type':'switch_schedule','on_seconds':0}},
+            'device_commands':{'room':command},
             'room_targets':{'room-a':{'mode':'low-temp','target_c':18}},'room_control_targets':{'room-a':18}}
         physical.ownership.records[owner] = {'originals':{entity:'off'}}
-        cap = {'owner':owner,'device':'room-device','maximum_w':0,'resume_controls':{entity:'on'}}
+        cap = {'owner':owner,'device':'room-device','maximum_w':0,'resume_controls':{entity:'heat' if inverter else 'on'}}
         self.source.capacity['coordination'] = {'caps':{'room-device':cap}}
         self.source.refresh_capacity = AsyncMock()
         self.source.capacity_update = AsyncMock()

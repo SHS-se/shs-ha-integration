@@ -85,22 +85,37 @@ class HeatPumpModeTests(IsolatedAsyncioTestCase):
         self.assertNotIn('set_temperature', self.calls)
         self.assertNotIn('climate.heater', self.physical.ownership.records[OWNER].get('last_commands', {}))
 
-    async def test_preheat_goal_stops_and_resumes_heat_without_writing_the_units_setting(self):
+    async def test_planned_heat_runs_above_the_room_goal_until_the_schedule_ends(self):
         native = self.configure(mode='heat', heating=True, room_c=23.1)
         native.attributes['hvac_action'] = 'idle'
-        self.assertIsNone((await self.apply())['error'])
-        self.assertEqual(native.state, 'heat', 'Heat mode is the room latch even when the compressor idles')
-        self.states['sensor.room'].state = '23.3'
+        for temperature in (23.1, 23.3, 24.5, 27):
+            with self.subTest(temperature=temperature):
+                self.states['sensor.room'].state = str(temperature)
+                self.assertTrue(self.physical.room_heat_request(OWNER, self.options, self.plan, self.slot),
+                                'capacity recovery must request the same uninterrupted run')
+                self.assertIsNone((await self.apply())['error'])
+                self.assertEqual(native.state, 'heat', 'the unit owns modulation inside its planned run')
+        self.assertFalse(self.calls)
+        self.heat(False)
         self.assertIsNone((await self.apply())['error'])
         self.assertEqual(native.state, 'off')
-        self.states['sensor.room'].state = '22.9'
-        self.assertIsNone((await self.apply())['error'])
-        self.assertEqual(native.state, 'heat')
         self.assertEqual(native.attributes['temperature'], OWN_SETTING)
-        self.assertNotIn('set_temperature', self.calls)
+        self.assertEqual(self.calls, ['set_hvac_mode'])
+
+    async def test_planned_heat_holds_when_the_room_observation_or_policy_is_missing(self):
+        native = self.configure(mode='heat', heating=True, room_c=27)
+        self.states['sensor.room'].state = 'unavailable'
+        self.assertIsNotNone((await self.apply())['error'])
+        self.assertEqual(native.state, 'heat')
+        self.assertFalse(self.calls)
+        self.states['sensor.room'].state = '27'
+        self.slot['room_control_targets'] = {}
+        self.assertIsNotNone((await self.apply())['error'])
+        self.assertEqual(native.state, 'heat')
+        self.assertFalse(self.calls)
 
     async def test_heat_starts_only_after_the_house_admits_its_demand(self):
-        native = self.configure(mode='off', heating=True)
+        native = self.configure(mode='off', heating=True, room_c=27)
         self.physical.external_ready = Mock(return_value=False)
         self.assertIsNotNone((await self.apply())['error'])
         self.assertEqual((self.calls, native.state), ([], 'off'))
@@ -303,7 +318,7 @@ class HeatPumpVerificationTests(IsolatedAsyncioTestCase):
         self.coordinator.optimisation_plan['room_members'] = {'room-a': ['heater']}
         self.coordinator.async_cached_device_configuration = AsyncMock(return_value=models)
         self.hass.config = SimpleNamespace(units=SimpleNamespace(temperature_unit='°C'))
-        self.states['sensor.room'] = State(20, unit_of_measurement='°C')
+        self.states['sensor.room'] = State(27, unit_of_measurement='°C')
         self.states['climate.room'] = State('off', min_temp=5, max_temp=30, target_temp_step=1,
             hvac_modes=['off', 'heat'], temperature=OWN_SETTING, current_temperature=18, hvac_action='off')
         self.slot['device_commands']['heater'] = {'type': 'heating_schedule', 'heating': True}
