@@ -672,7 +672,12 @@ class HomeAssistantSource:
         owner = settled.get('owner') or settled.get('logical')
         limit = None
         targets = settled.get('controls', {})
-        if len(targets) == 1 and self.metered_thermostat(owner, next(iter(targets)), source):
+        if owner and owner.startswith('device:') and device_mode(self.options(), owner) == 'control_verification':
+            # A settled command no longer reserves a native peak after control
+            # is relinquished. The load remains in measured house demand;
+            # capacity_bound still retains every unresolved issued effect.
+            limit = 0.0
+        elif len(targets) == 1 and self.metered_thermostat(owner, next(iter(targets)), source):
             # Only the enabled peak is released. Actual draw remains in the
             # meter partition, and capacity_bound retains every pending effect.
             limit = 0.0

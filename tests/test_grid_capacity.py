@@ -1447,6 +1447,43 @@ class LiveImportTests(unittest.IsolatedAsyncioTestCase):
             **raise_effect, 'peak_w': 4800, 'order': 2}
         self.assertEqual(self.source.import_required(), 11297)
 
+    async def test_verification_releases_settled_heat_peaks_but_keeps_uncertain_writes(self):
+        self.configure_ev()
+        self.service.import_limit_w = 15000
+        self.rows['sensor.house']['state'] = '9400'
+        self.source.refresh_capacity = AsyncMock()
+        effects = []
+        for key, peak, measured in [('living_room', 3111.2, 900), ('tv_room', 3045.1, 700)]:
+            entity = 'climate.' + key
+            owner = 'device:' + key
+            self.mapped_load(key, entity, 'heat', peak, 'controlling', measured)
+            effect = self.source.describe_import(owner, entity, 27)
+            self.source.capacity['devices'][effect['device']] = {
+                'effects': {}, 'settled': {**effect, 'owner': owner, 'order': 1}}
+            effects.append(effect)
+        options = self.source.configuration.options()
+        options['device_modes'].update(living_room='control_verification', tv_room='control_verification')
+        self.source.configuration.options = lambda: deepcopy(options)
+        self.rows['climate.living_room']['attributes']['temperature'] = 25
+        self.rows['climate.tv_room']['attributes']['temperature'] = 25
+
+        capacity = await self.source.request('battery_capacity', {})
+        self.assertEqual(capacity['external_import_w'], 9400)
+        self.assertEqual(self.source.import_required(), 9400)
+        self.assertFalse(self.calls, 'Changing capacity accounting must not write to the heaters')
+        self.rows['select.mode']['state'] = 'Command Charging (PV First)'
+        charging = self.source.describe_import('battery', 'number.charge', 4)
+        self.source.admit_import(charging)
+
+        effect = effects[0]
+        self.source.capacity['devices'][effect['device']]['effects']['uncertain'] = {
+            **effect, 'peak_w': 3111.2, 'order': 2, 'dispatch_through': 2, 'status': 'uncertain'}
+        self.assertAlmostEqual(self.source.import_required(), 9400 + 3111.2 - 900)
+        self.assertAlmostEqual((await self.source.request('battery_capacity', {}))['external_import_w'],
+                               9400 + 3111.2 - 900)
+        with self.assertRaisesRegex(ControlDeadlineError, 'house import capacity'):
+            self.source.admit_import(charging)
+
     async def test_learned_thermostat_reserves_added_watts_over_outlet_load(self):
         self.configure_ev()
         self.service.import_limit_w = 15000
