@@ -47,6 +47,7 @@ from .shs_core.device_operations import ControlDeadlineError, ControlObservation
 from .shs_core.gateway_journal import AdmissionPending, ConfigurationPending, GatewayJournal, GatewayConflict, digest
 from .shs_core.gateway_service import GatewayService, AppConnection
 from .shs_core.ev_charge_override import EvChargeOverride
+from .shs_core.vacation import VacationMode
 from .shs_core.heating_overrides import (HeatingOverrides, active_heating, heating_binding,
     heating_members, heating_room, relay_heat, room_temperature)
 from .shs_core.gateway_stream import GatewayCommands, GatewayOperations, GatewayRecord, GatewayStream
@@ -2464,6 +2465,7 @@ async def open_gateway(hass, entry):
     service = GatewayService(stream, identity, source)
     service.heating = HeatingOverrides(GatewayRecord(stream, 'heating_overrides'), service.heating_changed)
     service.ev_override = EvChargeOverride(GatewayRecord(stream, 'ev_charge_override'), service.heating_changed)
+    service.vacation = VacationMode(GatewayRecord(stream, 'vacation'), service.vacation_changed)
     source.service = service
     source.configuration = ExecutionConfiguration(GatewayRecord(stream,'execution_configuration'),
         source.invalidate, source.capture_configuration)
@@ -2490,6 +2492,7 @@ async def open_gateway(hass, entry):
         await source.configuration.load(dict(entry.options))
         await service.heating.load(source.options())
         await service.ev_override.load()
+        await service.vacation.load()
         admission = await stream.call('load_record','source_admission')
         if admission is not None:
             source.install_bindings(admission)
@@ -2505,6 +2508,7 @@ async def open_gateway(hass, entry):
         entry.async_create_background_task(hass, source.learn_device_draws(), name='shs_device_draw')
     except BaseException:
         service.heating.close()
+        service.vacation.close()
         await stream.close()
         await hass.async_add_executor_job(journal.close)
         raise

@@ -54,6 +54,24 @@ class PlanningJobTests(unittest.IsolatedAsyncioTestCase):
     def failures(self):
         return {item['key']:item for item in self.h.attention_items}
 
+    async def test_the_vacation_a_snapshot_was_made_under_is_remembered_across_a_restart(self):
+        on = {'revision': 3, 'enabled': True, 'start': None, 'end': '2026-12-28T17:00:00+00:00'}
+        self.assertEqual(self.h.vacation_submitted, 'off')
+        self.h._build_optimisation_snapshot.return_value = {'snapshot_id': 'snapshot', 'vacation': on}
+        await self.accept('manual')
+        key = 'on|None|2026-12-28T17:00:00+00:00'
+        self.assertEqual(self.h.vacation_submitted, key)
+        self.assertEqual(self.rig.records.saved['vacation_submitted'], key)
+        restarted = Rig(now=self.rig.now, options=self.rig.options, stored=self.rig.records.saved).household
+        restarted.async_report_runtime = AsyncMock()
+        restarted.async_battery_inputs_refresh = AsyncMock()
+        await restarted.async_restore_plan()
+        self.assertEqual(restarted.vacation_submitted, key)
+        # A snapshot from a home that never set one, or an older gateway, is no vacation.
+        self.h._build_optimisation_snapshot.return_value = {'snapshot_id': 'next'}
+        await self.h.async_optimisation_push(force_plan=True, replan_request_id='again')
+        self.assertEqual(self.rig.records.saved['vacation_submitted'], 'off')
+
     async def test_supplier_timeout_keeps_replan_pending_and_reports_only_the_price_connection(self):
         h = self.h
         h._sync_optimisation_issue = MethodType(type(h)._sync_optimisation_issue, h)

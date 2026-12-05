@@ -29,6 +29,7 @@ from shs_core.resource_profiling import process_resources
 from shs_core.runtime_projection import runtime_projection
 from .retention import RecentVerification
 from shs_core.verification_storage import VerificationStorage
+from shs_core.vacation import planning_key
 
 from .gateway_client import GatewayClient, GatewayDisconnected
 from .migration_export import file_digest
@@ -142,6 +143,8 @@ class AppEngine:
         self.households = {}
         self.history_drains = {}
         self.restart_requested = asyncio.Event()
+        # The vacation a plan has last been asked for, so that one change asks once.
+        self._vacation_requested = None
 
     def spawn(self, work, name='shs_app_work'):
         task = asyncio.create_task(work, name=name)
@@ -287,7 +290,7 @@ class AppEngine:
             # An observing plan has no physical battery generation. Keep the
             # command journal, hold the last setting and request a fresh plan.
             h._plan_configuration_changed = True
-        self.devices = RemoteDevices(self.gateway, h, wake_battery=self.wake_battery.set)
+        self.devices = RemoteDevices(self.gateway, h, wake_battery=self.wake_battery.set, vacation=self.vacation_seen)
         verification_store = VerificationStorage(stores/f'shs_energy.verification.{entry}.sqlite',asyncio.to_thread,
             record('verification.'),encode)
         controller = self.controller = ScheduledController(
@@ -781,6 +784,33 @@ class AppEngine:
 
     def request_restart(self):
         asyncio.get_running_loop().call_later(0.5,self.restart_requested.set)
+
+    def vacation_seen(self, value):
+        """Vacation mode is the household's own instruction: a change asks for a plan itself.
+
+        Owner decision, 5 December 2026 (docs/vacation-mode.md). What the newest snapshot sent
+        to each backend was made under is kept by that backend's household, so a change made
+        while the app was stopped is still planned for when it starts.
+        """
+        for household in self.households.values():
+            household.vacation = value
+        key = planning_key(value)
+        if key == self._vacation_requested or all(h.vacation_submitted == key for h in self.households.values()):
+            return
+        self._vacation_requested = key
+        for environment, household in self.households.items():
+            if household.vacation_submitted != key:
+                self.spawn(self.cloud_job(environment, lambda h=household: self.vacation_plan(h, key), stage='upload'),
+                    'vacation_replan_'+environment)
+
+    async def vacation_plan(self, h, key, *, wait=30, longest=900):
+        """Ask until a snapshot carries the change: a plan already being made was captured before it."""
+        while planning_key(h.vacation) == key and h.vacation_submitted != key:
+            h._plan_configuration_changed = True
+            await self.request_plan(h)
+            if h.vacation_submitted != key:
+                await asyncio.sleep(wait)
+                wait = min(longest, wait * 2)
 
     async def replan_all(self):
         for environment, household in self.households.items():

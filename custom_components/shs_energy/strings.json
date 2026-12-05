@@ -230,6 +230,24 @@
           "controlling": "Controlling"
         }
       }
+    },
+    "switch": {
+      "vacation_enabled": {
+        "name": "Vacation mode"
+      }
+    },
+    "datetime": {
+      "vacation_start": {
+        "name": "Vacation start"
+      },
+      "vacation_end": {
+        "name": "Vacation end"
+      }
+    },
+    "binary_sensor": {
+      "vacation_active": {
+        "name": "Vacation active"
+      }
     }
   },
   "issues": {

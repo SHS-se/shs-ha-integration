@@ -14,7 +14,9 @@ import tempfile
 from time import perf_counter, process_time
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT/'app'),str(ROOT/'tests'),str(ROOT/'custom_components/shs_energy')]
+sys.path[:0] = [str(ROOT/'app'),str(ROOT/'tests')]
+# Last: its Home Assistant platform modules must not stand in for the standard library's.
+sys.path.append(str(ROOT/'custom_components/shs_energy'))
 from test_battery_runtime import Rig
 from gateway_fixture import IDENTITY
 from shs_core.battery_runtime import iso

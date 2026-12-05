@@ -306,6 +306,10 @@ class Household:
         self._run_summaries: dict[str, tuple] = {}
         self._plan_contract = PlanContractCache(lambda: self.optimisation_plan)
         self._plan_configuration_changed = False
+        # Vacation mode as the gateway last reported it, and what the newest snapshot
+        # sent to this backend was made under (docs/vacation-mode.md).
+        self.vacation: dict[str, Any] | None = None
+        self.vacation_submitted = 'off'
         # The most each energy counter's equipment can draw, W, and the newest
         # catch-up whose stall may reach back past the quarters just read.
         self._counter_bounds_w: dict[str, float] = {}
@@ -658,6 +662,7 @@ class Household:
         self.optimisation_plan = stored.get("optimisation_plan")
         self.replan_recommendations = stored.get("replan_recommendations", [])
         self._plan_configuration_changed = stored.get("plan_configuration_changed", False)
+        self.vacation_submitted = stored.get("vacation_submitted", 'off')
         self.last_optimisation_push = stored.get("last_optimisation_push")
         self.last_optimisation_attempt = stored.get("last_optimisation_attempt")
         pending = stored.get("optimisation_pending_submission") or stored.get("optimisation_pending_job", {})
@@ -3938,6 +3943,11 @@ class Household:
         }
         if measurement_issues:
             snapshot["measurement_issues"] = measurement_issues
+        from .vacation import snapshot_value
+        vacation = snapshot_value(self.vacation)
+        if vacation is not None:
+            # The household's own statement; the planner reads it and decides what it means.
+            snapshot["vacation"] = vacation
         from .planning import build_operating_scope
         snapshot["operating_scope"] = build_operating_scope(
             options, scope_devices, device_models, device_profile_actuals, horizon
@@ -4824,6 +4834,8 @@ class Household:
                     if stored.get("optimisation_requested_replan", {}).get("replan_request_id") == replan_request_id:
                         stored.pop("optimisation_requested_replan", None)
                     stored.pop("optimisation_recapture", None)
+                    from .vacation import planning_key
+                    self.vacation_submitted = stored["vacation_submitted"] = planning_key(snapshot.get("vacation"))
                     stored["optimisation_pending_submission"] = {
                         "snapshot_id": snapshot["snapshot_id"],
                         "replan_request_id": replan_request_id,

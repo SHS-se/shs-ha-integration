@@ -21,7 +21,9 @@ parser.add_argument('--seconds',type=int,default=60)
 parser.add_argument('--core-root',type=Path,default=ROOT/'custom_components/shs_energy')
 args=parser.parse_args()
 if args.seconds < 1:parser.error('--seconds must be positive')
-sys.path[:0]=[str(ROOT/'app'),str(ROOT/'tests'),str(args.core_root)]
+sys.path[:0]=[str(ROOT/'app'),str(ROOT/'tests')]
+# Last: its Home Assistant platform modules must not stand in for the standard library's.
+sys.path.append(str(args.core_root))
 
 from test_battery_runtime import Rig
 from gateway_fixture import IDENTITY

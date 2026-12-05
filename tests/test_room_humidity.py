@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock
 
-sys.path.insert(0, str(Path(__file__).parents[1] / "custom_components" / "shs_energy"))
+sys.path.append(str(Path(__file__).parents[1] / "custom_components" / "shs_energy"))
 
 from shs_core.household_ports import HouseholdReadError
 from shs_core.room_humidity import (HISTORY_DAYS, NEW_HOURS, OLDER_DAYS, accepted_humidity_cursor, capture_room_humidity,

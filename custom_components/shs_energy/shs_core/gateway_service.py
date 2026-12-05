@@ -36,6 +36,7 @@ class GatewayService:
         self.battery = None
         self.heating = None
         self.ev_override = None
+        self.vacation = None
         self.reconciliation = None
         self.pending = {}
         self.projection = None
@@ -62,6 +63,14 @@ class GatewayService:
         self.source.heating_waiting.clear()
         if self.source.projection:
             self.source.projection.async_update_listeners()
+
+    def vacation_changed(self):
+        """Wake the app, which reads the record with its next synchronize, and the entities."""
+        self.updates['heating'] += 1
+        self.update_event.set()
+        projection = getattr(self.source, 'projection', None)
+        if projection:
+            projection.async_update_listeners()
 
     def heating_inventory(self):
         return {row['permission']['controller_id']: row for row in
@@ -198,6 +207,12 @@ class GatewayService:
             raise ValueError("The car's charge level or charger current range is not available")
         return await self.ev_override.change(field, value, soc=readings['soc'], need_kwh=readings['need'],
             maximum_a=readings['maximum_a'], options=readings['options'])
+
+    async def change_vacation(self, field, value):
+        """The record is local, so it is changed whether or not the app is connected."""
+        if self.closed or self.vacation is None:
+            raise AdmissionPending('SHS is starting')
+        return await self.vacation.change(field, value)
 
     async def change_heating(self, body):
         if not self.active or self.closed:
@@ -354,6 +369,8 @@ class GatewayService:
             self.closed = True
             if self.heating is not None:
                 self.heating.close()
+            if self.vacation is not None:
+                self.vacation.close()
             self.source.closed = True
             self.stream.listeners.discard(self.receipts_changed)
             self.revoke()
@@ -527,6 +544,8 @@ class AppConnection(GatewayConnection):
                 result['heating'] = s.heating.value
             if s.ev_override is not None:
                 result['ev_override'] = s.ev_override.value
+            if s.vacation is not None:
+                result['vacation'] = s.vacation.value
             return result
         if op == 'heating':
             return (await s.change_heating(body['edit']) if body['edit'] is not None

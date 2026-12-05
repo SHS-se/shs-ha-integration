@@ -1,0 +1,140 @@
+"""Durable vacation mode: a switch, a start and an end (docs/vacation-mode.md).
+
+The record is the household's own statement that the home is empty between two
+moments. The planner makes the schedule from it; nothing here chooses a
+temperature or writes to a device.
+"""
+import asyncio
+from datetime import datetime, timezone
+
+FIELDS = ('enabled', 'start', 'end')
+
+
+def utcnow():
+    return datetime.now(timezone.utc)
+
+
+def empty():
+    return dict(revision=0, enabled=False, start=None, end=None)
+
+
+def moment(value):
+    """An aware moment from a stored ISO string; None when there is none or it cannot be read."""
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else None
+
+
+def vacation_active(value, now):
+    """True between start and end while switched on. An unreadable record is no vacation."""
+    if not isinstance(value, dict) or value.get('enabled') is not True:
+        return False
+    start, end = moment(value.get('start')), moment(value.get('end'))
+    return (start is None or start <= now) and (end is None or now < end)
+
+
+def snapshot_value(value):
+    """What a planning snapshot carries, or None when the gateway has reported no record."""
+    if not isinstance(value, dict):
+        return None
+    return {key: value.get(key) for key in ('revision', *FIELDS)}
+
+
+def planning_key(value):
+    """What a plan depends on: nothing while switched off, else the two moments."""
+    if not isinstance(value, dict) or value.get('enabled') is not True:
+        return 'off'
+    return f"on|{value.get('start')}|{value.get('end')}"
+
+
+class VacationMode:
+    def __init__(self, store, changed, *, now=utcnow):
+        self.store, self.changed, self.now = store, changed, now
+        self.lock = asyncio.Lock()
+        self.value = empty()
+        self.timer = None
+        self.closed = False
+
+    async def load(self):
+        saved = await self.store.async_load()
+        if isinstance(saved, dict) and set(saved) == set(empty()):
+            self.value = saved
+        await self.elapse()
+
+    def close(self):
+        self.closed = True
+        self.cancel()
+
+    def cancel(self):
+        if self.timer is not None:
+            self.timer.cancel()
+            self.timer = None
+
+    @property
+    def active(self):
+        return vacation_active(self.value, self.now())
+
+    def view(self):
+        return {**self.value, 'active': self.active}
+
+    def schedule(self):
+        """Wake at the start, so the entities change then, and at the end, to switch off."""
+        self.cancel()
+        if self.closed or not self.value['enabled']:
+            return
+        now = self.now()
+        upcoming = [at for at in (moment(self.value['start']), moment(self.value['end'])) if at is not None and at > now]
+        if upcoming:
+            self.timer = asyncio.get_running_loop().call_later(
+                (min(upcoming) - now).total_seconds(), self.due)
+
+    def due(self):
+        if not self.closed:
+            asyncio.get_running_loop().create_task(self.elapse(notify=True))
+
+    async def elapse(self, notify=False):
+        """Switch off once the end has passed; the moments are kept for the next vacation."""
+        async with self.lock:
+            end = moment(self.value['end'])
+            if self.value['enabled'] and end is not None and end <= self.now():
+                new = {**self.value, 'enabled': False, 'revision': self.value['revision'] + 1}
+                await self.store.async_save(new)
+                self.value = new
+            self.schedule()
+        if notify and not self.closed:
+            self.changed()
+
+    async def change(self, field, value):
+        if field not in FIELDS:
+            raise ValueError('Invalid vacation control')
+        async with self.lock:
+            new = dict(self.value)
+            if field == 'enabled':
+                if type(value) is not bool:
+                    raise ValueError('Vacation mode is on or off')
+                new['enabled'] = value
+            else:
+                if value is not None and moment(value) is None:
+                    raise ValueError('Enter a date and time')
+                new[field] = None if value is None else moment(value).astimezone(timezone.utc).isoformat()
+            start, end = moment(new['start']), moment(new['end'])
+            if new['enabled']:
+                # Only a vacation that is switched on has to make sense; the moments of
+                # an earlier one stay as they were until the next is set.
+                if end is not None and end <= self.now():
+                    raise ValueError('Set a vacation end in the future before switching vacation mode on')
+                if start is not None and end is not None and end <= start:
+                    raise ValueError('The vacation must end after it starts')
+            if {key: new[key] for key in FIELDS} == {key: self.value[key] for key in FIELDS}:
+                return self.value
+            new['revision'] = self.value['revision'] + 1
+            await self.store.async_save(new)
+            self.value = new
+            self.schedule()
+        if not self.closed:
+            self.changed()
+        return new

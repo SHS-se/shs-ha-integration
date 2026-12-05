@@ -279,3 +279,72 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
         h.client.request_replan.assert_not_awaited()
         h.async_optimisation_push.assert_not_awaited()
         observer.async_optimisation_push.assert_awaited_once_with(force_plan=True)
+
+    def vacation_engine(self, **households):
+        engine=AppEngine.__new__(AppEngine)
+        engine.households=households
+        engine._vacation_requested=None
+        engine.spawned=[]
+        engine.spawn=lambda work,name='work':engine.spawned.append((name,work))
+        async def cloud_job(environment,operation,*,stage):
+            await operation()
+        engine.cloud_job=cloud_job
+        return engine
+
+    async def test_a_vacation_change_asks_each_backend_for_a_plan_once(self):
+        on={'revision':3,'enabled':True,'start':None,'end':'2026-12-28T17:00:00+00:00'}
+        key='on|None|2026-12-28T17:00:00+00:00'
+        selected=SimpleNamespace(vacation=None,vacation_submitted='off',_plan_configuration_changed=False)
+        observer=SimpleNamespace(vacation=None,vacation_submitted='off',_plan_configuration_changed=False)
+        engine=self.vacation_engine(test=selected,production=observer)
+        asked=[]
+        async def request_plan(h):
+            asked.append(h)
+            h.vacation_submitted=key
+            return True
+        engine.request_plan=request_plan
+        engine.vacation_seen({'revision':0,'enabled':False,'start':None,'end':None})
+        self.assertEqual(engine.spawned,[],'A home that never set a vacation asks for nothing')
+        engine.vacation_seen(on)
+        engine.vacation_seen(on)
+        self.assertEqual([name for name,_ in engine.spawned],['vacation_replan_test','vacation_replan_production'])
+        self.assertEqual((selected.vacation,observer.vacation),(on,on))
+        for _name,work in engine.spawned:await work
+        self.assertEqual(asked,[selected,observer])
+        self.assertTrue(selected._plan_configuration_changed)
+        engine.spawned.clear()
+        engine.vacation_seen({**on,'revision':4,'enabled':False})
+        self.assertEqual(len(engine.spawned),2,'Switching it off is a change too')
+        for _name,work in engine.spawned:work.close()
+
+    async def test_a_change_made_while_the_app_was_stopped_is_planned_when_it_starts(self):
+        on={'revision':3,'enabled':True,'start':None,'end':None}
+        current=SimpleNamespace(vacation=None,vacation_submitted='on|None|None',_plan_configuration_changed=False)
+        engine=self.vacation_engine(test=current)
+        engine.vacation_seen(on)
+        self.assertEqual(engine.spawned,[],'The newest snapshot already carried it')
+        behind=SimpleNamespace(vacation=None,vacation_submitted='off',_plan_configuration_changed=False)
+        engine=self.vacation_engine(test=behind)
+        engine.vacation_seen(on)
+        self.assertEqual(len(engine.spawned),1)
+        for _name,work in engine.spawned:work.close()
+
+    async def test_it_asks_again_until_a_snapshot_carries_the_change_and_stops_if_it_is_changed_back(self):
+        on={'revision':3,'enabled':True,'start':None,'end':None}
+        h=SimpleNamespace(vacation=on,vacation_submitted='off',_plan_configuration_changed=False)
+        engine=self.vacation_engine(test=h)
+        calls=[]
+        async def request_plan(_h):
+            calls.append(1)
+            if len(calls)==2:h.vacation_submitted='on|None|None'
+            return True
+        engine.request_plan=request_plan
+        with patch('shs_app.engine.asyncio.sleep',new=AsyncMock()) as sleep:
+            await engine.vacation_plan(h,'on|None|None')
+        self.assertEqual(len(calls),2,'A plan already being made was captured before the change')
+        sleep.assert_awaited_once_with(30)
+        h.vacation_submitted='off'
+        h.vacation={**on,'enabled':False}
+        await engine.vacation_plan(h,'on|None|None')
+        self.assertEqual(len(calls),2)
+

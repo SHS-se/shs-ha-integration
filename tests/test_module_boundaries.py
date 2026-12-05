@@ -28,6 +28,7 @@ PURE_MODULES = (
     "shs_wire.protocol", "shs_core.native_records", "shs_core.native_readings", "shs_core.device_power",
     "shs_core.execution_replan", "shs_core.execution_configuration", "shs_core.discovery", "shs_core.configuration_view",
     "shs_core.gateway_service", "shs_core.runtime_projection", "shs_core.heating_overrides", "shs_core.ev_charge_override",
+    "shs_core.vacation",
     "shs_core.battery_gateway",
     "shs_core.device_port",
     "shs_core.device_gateway",
@@ -77,6 +78,7 @@ HOME_ASSISTANT_MODULES = (
     "recorder_source",
     "diagnostics",
     "sensor", "number", "button", "heating_entities", "ev_override_entities", "equipment",
+    "switch", "datetime", "binary_sensor", "vacation_entities",
     "controller_events", "battery_sigen",
 )
 
@@ -156,6 +158,25 @@ class ModuleBoundaryTests(unittest.TestCase):
             set(),
             "a new module must be classified as pure or Home Assistant-facing",
         )
+
+    def test_the_package_directory_never_goes_ahead_of_the_standard_library(self) -> None:
+        """`select.py` and `datetime.py` are Home Assistant platforms.
+
+        At the front of the import path they are imported in place of Python's
+        own modules of the same name, so tests and scripts append the package
+        directory instead of inserting it.
+        """
+        root = PACKAGE.parents[1]
+        offenders = []
+        for path in [*(root / "tests").glob("*.py"), *(root / "scripts").glob("*.py")]:
+            if path == Path(__file__):
+                continue
+            for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+                if "shs_energy" in line and ("sys.path.insert(0" in line or "sys.path[:0]" in line or "PYTHONPATH" in line):
+                    offenders.append(f"{path.name}:{number}")
+        self.assertEqual(offenders, [])
+        shadowing = sorted(path.stem for path in PACKAGE.glob("*.py") if path.stem in sys.stdlib_module_names)
+        self.assertEqual(shadowing, ["datetime", "select"], "a new platform module with a standard-library name needs the same care")
 
     def test_every_repair_is_raised_through_one_recorder(self) -> None:
         """A repair the panel does not know about is how green means nothing.

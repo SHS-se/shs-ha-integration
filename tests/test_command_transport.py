@@ -127,10 +127,11 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(before,self.path.read_bytes())
 
     async def test_lease_is_held_until_process_exit_even_after_setup_retries(self):
-        script = "from shs_core.command_journal import process_lease; import sys; process_lease(sys.argv[1]); process_lease(sys.argv[1]); print('held',flush=True); sys.stdin.readline()"
-        env = dict(__import__('os').environ, PYTHONPATH=str(Path(__file__).parents[1]/'custom_components/shs_energy'))
-        # command_journal does not import select; subprocess was imported first.
-        process = subprocess.Popen([sys.executable,'-c',script,str(self.lock_path)],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True,env=env)
+        # The package directory goes last on the path: its Home Assistant platform modules
+        # (select.py, datetime.py) must never stand in for the standard library's.
+        script = "import sys; sys.path.append(sys.argv[2]); from shs_core.command_journal import process_lease; process_lease(sys.argv[1]); process_lease(sys.argv[1]); print('held',flush=True); sys.stdin.readline()"
+        package = str(Path(__file__).parents[1]/'custom_components/shs_energy')
+        process = subprocess.Popen([sys.executable,'-c',script,str(self.lock_path),package],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
         try:
             self.assertEqual(process.stdout.readline().strip(),'held')
             with self.assertRaises(WriterActive):

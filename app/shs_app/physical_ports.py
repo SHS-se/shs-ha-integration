@@ -10,8 +10,9 @@ from shs_core.runtime_json import encode_value, decode_value
 
 
 class RemoteDevices:
-    def __init__(self, gateway, household, *, wake_battery):
+    def __init__(self, gateway, household, *, wake_battery, vacation=None):
         self.gateway, self.household = gateway, household
+        self.vacation = vacation
         self.context = None
         self.wake_battery = wake_battery
         self.policy = None
@@ -32,6 +33,9 @@ class RemoteDevices:
         # plans against the limit it will return to (docs/ev-charge-override.md).
         self.household.ev_override_limit = ((override['saved_limit'], override['raised_limit'])
             if override and override.get('raised_limit') is not None else None)
+        vacation = result.pop('vacation', None)
+        if vacation is not None and self.vacation is not None:
+            self.vacation(vacation)
         self.control_notices = result.pop('control_notices', {})
         await self.household.async_capacity_recovered(result.pop('capacity_recoveries'))
         return result

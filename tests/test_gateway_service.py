@@ -80,6 +80,29 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         await self.activate()
         self.assertTrue(self.service.active)
 
+    async def test_vacation_mode_is_kept_by_the_gateway_and_read_by_the_app_with_its_synchronize(self):
+        from shs_core.vacation import VacationMode
+        self.service.vacation = VacationMode(GatewayRecord(self.stream, 'vacation'), self.service.vacation_changed)
+        await self.service.vacation.load()
+        self.addCleanup(self.service.vacation.close)
+        await self.activate()
+        models = self.coordinator.optimisation_plan['device_models']
+        self.assertEqual((await self.call('synchronize', {'models': models}))['vacation'],
+            {'revision': 0, 'enabled': False, 'start': None, 'end': None})
+        after = await self.call('updates', {'after': {'receipts': 0, 'requests': 0, 'heating': 0, 'heating_capacity': 0}})
+        # Changed without the app: the record is local to Home Assistant.
+        await self.service.change_vacation('enabled', True)
+        woken = await self.call('updates', {'after': after})
+        self.assertEqual(woken['heating'], after['heating'] + 1)
+        self.assertEqual((await self.call('synchronize', {'models': models}))['vacation'],
+            {'revision': 1, 'enabled': True, 'start': None, 'end': None})
+        reopened = VacationMode(GatewayRecord(self.stream, 'vacation'), lambda: None)
+        await reopened.load()
+        self.addCleanup(reopened.close)
+        self.assertTrue(reopened.value['enabled'])
+        with self.assertRaisesRegex(ValueError, 'on or off'):
+            await self.service.change_vacation('enabled', 'yes')
+
     async def test_notification_wait_is_idle_without_journal_calls_and_wakes_after_commit(self):
         after=await self.call('updates',{'after':{'receipts':0,'requests':0,'heating':0,'heating_capacity':0}})
         from unittest.mock import patch
