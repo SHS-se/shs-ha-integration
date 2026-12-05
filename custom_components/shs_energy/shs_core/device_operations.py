@@ -1042,6 +1042,29 @@ class DeviceOperations:
             raise ControlObservationError(str(error), entity,
                 'Check the configured room thermometer group; existing settings are retained.', unavailable=True) from error
 
+    def room_heat_request(self, device, options, plan, slot, *, target_c=None):
+        """One read-only demand resolution for execution and capacity recovery."""
+        from .room_targets import room_target, requested_heat
+        key = device.removeprefix('device:')
+        mapping = options['device_control_mappings'][key]
+        model = next(m for m in plan['device_models'] if m['key'] == key)
+        area = mapping.get('room_area_id')
+        try:
+            policy = None if target_c is not None else room_target(plan, slot, area, key)
+        except ValueError as error:
+            raise ControlPlanError(str(error)) from error
+        temperature = self.controlled_room_temperature(options, area, plan)
+        native = self.actuator_state(actuator_targets(mapping)[0])
+        # Inverter Heat mode remains the latch while its compressor idles.
+        previous = (native.state == 'on' if mapping['control_type'] == 'switch_schedule'
+                    else native.state == 'heat' if heat_pump_by_mode(model, mapping)
+                    else native.attributes.get('hvac_action') == 'heating')
+        command = slot_command(slot, key) if target_c is None else {}
+        economic = command.get('heating') is True or command.get('on_seconds') == 900
+        return requested_heat(temperature, target_c if policy is None else policy.target_c,
+            economic=economic, floor=policy.floor_c if policy else None, previous=previous,
+            curtailed=bool((slot or {}).get('heating_curtailed')))
+
     async def execute_device(self, device, options, slot, *, target_c=None, suspend_heat=False):
         key = device.removeprefix("device:")
         mapping = options["device_control_mappings"][key]
@@ -1067,7 +1090,6 @@ class DeviceOperations:
         errors = execution_setup_errors(mapping)
         if errors:
             raise ValueError("; ".join(errors))
-        from .room_targets import room_target, requested_heat
         model = next(m for m in models if m["key"] == key)
         by_mode = heat_pump_by_mode(model, mapping)
         area = mapping.get('room_area_id')
@@ -1075,19 +1097,7 @@ class DeviceOperations:
         room_override = target_c is not None and model.get('category') == 'heating' and area
         room_demand = None
         if room_interval or room_override:
-            try:
-                required = target_c if room_override else room_target(selected, slot, area, key).target_c
-            except ValueError as error:
-                raise ControlPlanError(str(error)) from error
-            temperature = self.controlled_room_temperature(options, area, selected)
-            native = self.actuator_state(actuator_targets(mapping)[0])
-            # Native HVAC action, not an ambient-derived setpoint, carries the hysteresis state.
-            # A heat pump is on while SHS has it in Heat; its compressor idles on its own setting.
-            previous = (native.state == 'on' if kind == 'switch_schedule' else native.state == 'heat' if by_mode
-                        else native.attributes.get('hvac_action') == 'heating')
-            economic = False if room_override else (command.get('heating') is True or command.get('on_seconds') == 900)
-            room_demand = requested_heat(temperature, required, economic=economic, previous=previous,
-                                        curtailed=bool((slot or {}).get('heating_curtailed')))
+            room_demand = self.room_heat_request(device, options, selected, slot, target_c=target_c)
             if kind == 'switch_schedule':
                 command = {'type':'switch_schedule', 'on_seconds':900 if room_demand else 0}
         interval_heat = command["type"] == "heating_schedule" or room_override and kind == 'setpoint'

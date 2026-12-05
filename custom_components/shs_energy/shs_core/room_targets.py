@@ -9,6 +9,7 @@ class RoomTarget:
     room: str
     mode: str
     target_c: float
+    floor_c: float
 
 
 def room_target(plan, slot, room, device):
@@ -25,12 +26,20 @@ def room_target(plan, slot, room, device):
             or value['mode'] not in ('off', 'low-temp', 'high-temp')
             or type(value['target_c']) not in (int, float) or not isfinite(value['target_c'])):
         raise ValueError('The current room target is unavailable; request a new plan')
-    return RoomTarget(room, value['mode'], float(value['target_c']))
+    controls = slot.get('room_control_targets', {})
+    target = controls.get(room) if isinstance(controls, dict) else None
+    if type(target) not in (int, float) or not isfinite(target) or target < value['target_c']:
+        raise ValueError('The current room controller target is unavailable; request a new plan')
+    return RoomTarget(room, value['mode'], float(target), float(value['target_c']))
 
 
-def requested_heat(temperature, target, *, economic=False, previous=False, curtailed=False):
-    """Targets are floors; economic preheat can exceed them, explicit overrides cannot."""
-    return not curtailed and (economic or relay_heat(temperature, target, 'on' if previous else 'off') == 'on')
+def requested_heat(temperature, target, *, economic=False, floor=None, previous=False, curtailed=False):
+    """Economic opportunities seek the finite goal; other members maintain the floor.
+
+    An explicit override supplies only its replacement target (no floor).
+    """
+    threshold = target if economic or floor is None else floor
+    return not curtailed and relay_heat(temperature, threshold, 'on' if previous else 'off') == 'on'
 
 
 def current_room_temperature(reference, read, unit, group=None):

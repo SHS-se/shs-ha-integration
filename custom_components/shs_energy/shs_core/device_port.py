@@ -39,7 +39,8 @@ def device_intent(device, operation, plan, slot, *, configuration_revision, poli
         elif device.startswith('device:'):
             parameters.update(commands=slot['device_commands'], models=plan['device_models'])
             if 'room_targets' in slot:
-                parameters.update(room_targets=slot['room_targets'], room_members=plan.get('room_members', {}))
+                parameters.update(room_targets=slot['room_targets'], room_members=plan.get('room_members', {}),
+                                  room_control_targets=slot.get('room_control_targets', {}))
             if slot.get('charge_setback'):
                 parameters['charge_setback'] = True
         else:

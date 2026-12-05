@@ -1654,7 +1654,11 @@ class HomeAssistantSource:
             requested = parameters['pool_permitted']
         else:
             command = parameters['commands'][owner.removeprefix('device:')]
-            requested = command['type'] == 'room_relay' or command.get('permitted') or command.get('on_seconds',0) > 0
+            if 'room_targets' in parameters and command['type'] in ('heating_schedule', 'switch_schedule'):
+                physical = self.service.physical
+                requested = physical.room_heat_request(owner, physical.active_options, physical.plan, physical.slot)
+            else:
+                requested = command['type'] == 'room_relay' or command.get('permitted') or command.get('on_seconds',0) > 0
         if requested:
             effect = self.capacity_resume_effect(cap)
             if effect is not None:

@@ -143,6 +143,7 @@ class GatewayService:
             equipment_names={owner: row['name'] for owner, (row, _) in members.items()},
             room_target_c=active['target_c'] if active else room_target,
             scheduled_room_mode=self.single_heating_value(row.get('scheduled_room_mode') for row, _ in members.values()),
+            scheduled_floor_c=self.single_heating_value(row.get('scheduled_floor_c') for row, _ in members.values()),
             expires_at=active['expires_at'] if active else None, applied_c=applied,
             # Room temperatures use the website Comfort editor domain, not the native actuator grid.
             min_c=5 if area else max(lower, default=None), max_c=30 if area else min(upper, default=None),

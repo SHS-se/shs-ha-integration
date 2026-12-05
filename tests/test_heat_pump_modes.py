@@ -34,6 +34,7 @@ class HeatPumpModeTests(IsolatedAsyncioTestCase):
                                  hvac_action='heating' if mode == 'heat' else 'off')
         self.slot = {'start': self.clock.isoformat(),
                      'room_targets': {'room-a': {'mode': 'low-temp', 'target_c': floor_c}},
+                     'room_control_targets': {'room-a': max(floor_c, 23)},
                      'device_commands': {'heater': {'type': 'heating_schedule', 'heating': heating}}}
         return native
 
@@ -83,6 +84,20 @@ class HeatPumpModeTests(IsolatedAsyncioTestCase):
         self.assertEqual(self.calls, ['set_hvac_mode', 'set_hvac_mode'])
         self.assertNotIn('set_temperature', self.calls)
         self.assertNotIn('climate.heater', self.physical.ownership.records[OWNER].get('last_commands', {}))
+
+    async def test_preheat_goal_stops_and_resumes_heat_without_writing_the_units_setting(self):
+        native = self.configure(mode='heat', heating=True, room_c=23.1)
+        native.attributes['hvac_action'] = 'idle'
+        self.assertIsNone((await self.apply())['error'])
+        self.assertEqual(native.state, 'heat', 'Heat mode is the room latch even when the compressor idles')
+        self.states['sensor.room'].state = '23.3'
+        self.assertIsNone((await self.apply())['error'])
+        self.assertEqual(native.state, 'off')
+        self.states['sensor.room'].state = '22.9'
+        self.assertIsNone((await self.apply())['error'])
+        self.assertEqual(native.state, 'heat')
+        self.assertEqual(native.attributes['temperature'], OWN_SETTING)
+        self.assertNotIn('set_temperature', self.calls)
 
     async def test_heat_starts_only_after_the_house_admits_its_demand(self):
         native = self.configure(mode='off', heating=True)
@@ -293,6 +308,7 @@ class HeatPumpVerificationTests(IsolatedAsyncioTestCase):
             hvac_modes=['off', 'heat'], temperature=OWN_SETTING, current_temperature=18, hvac_action='off')
         self.slot['device_commands']['heater'] = {'type': 'heating_schedule', 'heating': True}
         self.slot['room_targets'] = {'room-a': {'mode': 'low-temp', 'target_c': 18}}
+        self.slot['room_control_targets'] = {'room-a': 23}
         await self.controller.async_start()
         attempt = self.journal.attempts[0]
         self.assertEqual(attempt['outcome'], 'verified', attempt)

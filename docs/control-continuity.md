@@ -274,3 +274,13 @@ import relief. Missing or expired plans, missing observations, restarts and
 faults still hold the last setting sent. Verification still relinquishes at the
 current settings, and explicit handover returns the captured mode as described
 under "What restores captured settings".
+
+### 5 December 2026 — restored finite preheat targets
+
+The owner's restoration request replaces unconditional economic ON demand with
+the current compiled finite room target. OFF opportunities continue to protect
+the configured floor. An override replaces that target; resume/expiry use the
+current slot. Capacity restoration tests this same room demand, including floor
+heat in an economic OFF slot. No restart, missing plan, missing reading or
+Verification transition gains permission to write or release equipment.
+The Heat/Off-only inverter rule and admitted activation remain unchanged.

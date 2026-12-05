@@ -15,11 +15,13 @@ class RoomTargetTests(TestCase):
     def test_floor_preheat_override_and_modes(self):
         plan = {'room_members': {'room-a': ['heater', 'relay']}}
         for mode, target in [('off', 11), ('low-temp', 17), ('high-temp', 21)]:
-            slot = {'room_targets': {'room-a': {'mode': mode, 'target_c': target}}}
-            self.assertEqual(room_target(plan, slot, 'room-a', 'relay').target_c, target)
+            slot = {'room_targets': {'room-a': {'mode': mode, 'target_c': target}}, 'room_control_targets': {'room-a': target + 3}}
+            self.assertEqual(room_target(plan, slot, 'room-a', 'relay').target_c, target + 3)
+            self.assertEqual(room_target(plan, slot, 'room-a', 'relay').floor_c, target)
             self.assertTrue(requested_heat(target - .1, target))
             self.assertFalse(requested_heat(target + .3, target))
-            self.assertTrue(requested_heat(target + 2, target, economic=True))
+            self.assertTrue(requested_heat(target + 2, target + 3, floor=target, economic=True))
+            self.assertFalse(requested_heat(target + 3.3, target + 3, floor=target, economic=True, previous=True))
             self.assertFalse(requested_heat(target + 2, target, economic=False))
             self.assertFalse(requested_heat(target - 1, target, curtailed=True))
         with self.assertRaises(ValueError):
@@ -31,6 +33,16 @@ class RoomTargetTests(TestCase):
                            ({'room_members':{'a':['heater']}}, {'room_targets':{'a':{'mode':'low-temp','target_c':None}}})]:
             with self.assertRaises(ValueError):
                 room_target(plan, slot, 'a', 'heater')
+
+    def test_missing_or_malformed_control_goal_isolated_from_other_rooms(self):
+        plan = {'room_members': {'a':['heater'], 'b':['other']}}
+        floors = {'a':{'mode':'low-temp','target_c':18}, 'b':{'mode':'high-temp','target_c':21}}
+        for goals in [None, [], {}, {'a':float('nan')}, {'a':17}, {'a':True}]:
+            slot = {'room_targets':floors, 'room_control_targets':goals}
+            with self.assertRaises(ValueError):
+                room_target(plan,slot,'a','heater')
+            slot['room_control_targets'] = {**(goals if isinstance(goals,dict) else {}), 'b':22.1}
+            self.assertEqual(room_target(plan,slot,'b','other').target_c,22.1)
 
     def test_group_uses_configured_scale_and_current_values(self):
         states = {'sensor.primary':State(18, unit_of_measurement='°C'), 'sensor.secondary':State(17, unit_of_measurement='°C')}
@@ -66,7 +78,7 @@ class RoomFloorExecutionTests(IsolatedAsyncioTestCase):
         self.models[0].update(control_type=kind, load_type='fixed_full_load')
         self.plan['room_members'] = {'room-a':['heater']}
         self.states['climate.heater'].attributes.update(current_temperature=23, hvac_action='idle')
-        self.slot = {'start': self.clock.isoformat(), 'room_targets': {'room-a': {'mode':'low-temp','target_c':18}},
+        self.slot = {'start': self.clock.isoformat(), 'room_targets': {'room-a': {'mode':'low-temp','target_c':18}}, 'room_control_targets': {'room-a':21.4},
             'device_commands': {'heater': {'type':'heating_schedule','heating':False} if kind == 'setpoint'
                 else {'type':'switch_schedule','on_seconds':0}}}
 
@@ -114,6 +126,17 @@ class RoomFloorExecutionTests(IsolatedAsyncioTestCase):
         self.assertIsNone((await self.apply())['error'])
         self.assertEqual(self.states['switch.heater'].state, 'off')
 
+    async def test_economic_preheat_stops_at_its_finite_goal_and_restarts_below_it(self):
+        self.configure('switch_schedule')
+        self.slot['device_commands']['heater']['on_seconds'] = 900
+        for temperature, expected in [(20.9,'on'),(21.5,'on'),(21.7,'off'),(21.3,'on')]:
+            self.states['sensor.room'].state = str(temperature)
+            self.assertIsNone((await self.apply())['error'])
+            self.assertEqual(self.states['switch.heater'].state, expected)
+        calls = list(self.calls)
+        self.assertTrue(self.physical.room_heat_request(OWNER, self.options, self.plan, self.slot))
+        self.assertEqual(self.calls, calls, 'reading room demand cannot write equipment')
+
     async def test_missing_policy_holds_sent_setting_until_a_current_policy_returns(self):
         self.configure('switch_schedule')
         self.assertIsNone((await self.apply())['error'])
@@ -140,6 +163,7 @@ class RoomFloorExecutionTests(IsolatedAsyncioTestCase):
         self.clock += timedelta(minutes=61)
         self.assertIsNone(active_heating(self.book.value, self.options, OWNER, self.clock))
         self.slot['room_targets']['room-a'] = {'mode':'high-temp','target_c':21}
+        self.slot['room_control_targets']['room-a'] = 21
         self.slot['device_commands']['heater']['on_seconds'] = 0
         self.states['sensor.room'].state = '20'
         self.assertIsNone((await self.apply())['error'])

@@ -295,13 +295,14 @@ class DeviceGateway(DeviceOperations):
             return {'device_models':p['models'], 'pool':{'stop_temperature_c':p['stop_temperature_c']}}, dict(start=p['start'], pool_w=p['heating_w'], pool_permitted=p['pool_permitted'])
         if intent.device.startswith('device:'):
             key = intent.device.removeprefix('device:')
-            if (set(p) - {'charge_setback', 'run', 'room_targets', 'room_members', 'room_group', 'heating_curtailed'} != {'start', 'commands', 'models'}
+            if (set(p) - {'charge_setback', 'run', 'room_targets', 'room_control_targets', 'room_members', 'room_group', 'heating_curtailed'} != {'start', 'commands', 'models'}
                     or not valid_run(p.get('run'))
                     or type(p.get('charge_setback', False)) is not bool
                     or type(p.get('heating_curtailed', False)) is not bool or key not in p['commands']):
                 raise ValueError('Invalid mapped device intention')
             return {'device_models':p['models'], 'room_members':p.get('room_members', {}), 'room_group':p.get('room_group')}, dict(
                 start=p['start'], device_commands=p['commands'], room_targets=p.get('room_targets', {}),
+                room_control_targets=p.get('room_control_targets', {}),
                 heating_curtailed=p.get('heating_curtailed', False), charge_setback=p.get('charge_setback', False))
         raise ValueError('Battery control requires an admitted native transition')
 

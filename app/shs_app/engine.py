@@ -636,7 +636,7 @@ class AppEngine:
                                 from shs_core.room_targets import room_target
                                 try:
                                     target = room_target(selected, slot, area, device['key'])
-                                    device.update(planned_room_target_c=target.target_c, scheduled_room_mode=target.mode)
+                                    device.update(planned_room_target_c=target.target_c, scheduled_floor_c=target.floor_c, scheduled_room_mode=target.mode)
                                 except ValueError:
                                     pass
                             try:

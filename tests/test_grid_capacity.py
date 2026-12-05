@@ -33,6 +33,47 @@ class ImportArithmeticTests(unittest.TestCase):
 class LiveImportTests(unittest.IsolatedAsyncioTestCase):
     asyncSetUp = metadata.MetadataTests.asyncSetUp
 
+    async def test_a_curtailed_economic_off_room_resumes_its_floor_when_capacity_returns(self):
+        owner, entity = 'device:room', 'switch.room'
+        options = {'rooms':{'room-a':{'temperature_entity_id':'sensor.room'}},
+            'device_control_mappings':{'room':{'room_area_id':'room-a','control_type':'switch_schedule',
+                'actuator_entity_ids':[entity]}}}
+        self.rows[entity] = {'state':'off','attributes':{}}
+        self.rows['sensor.room'] = {'state':'17','attributes':{'unit_of_measurement':'°C'}}
+        def read(entity):
+            row = self.rows.get(entity)
+            return SimpleNamespace(state=row['state'],attributes=row['attributes']) if row else None
+        physical = self.physical
+        physical.observed_state = physical.actuator_state = read
+        physical.inputs = SimpleNamespace(temperature_unit=lambda:'°C')
+        physical.controlled_room_temperature = DeviceOperations.controlled_room_temperature.__get__(physical)
+        physical.room_heat_request = DeviceOperations.room_heat_request.__get__(physical)
+        physical.active_options = options
+        physical.plan = {'device_models':[{'key':'room','category':'heating','control_type':'switch_schedule',
+            'load_type':'fixed_full_load'}], 'room_members':{'room-a':['room']}}
+        physical.slot = {'start':datetime.now(timezone.utc).isoformat(),
+            'device_commands':{'room':{'type':'switch_schedule','on_seconds':0}},
+            'room_targets':{'room-a':{'mode':'low-temp','target_c':18}},'room_control_targets':{'room-a':18}}
+        physical.ownership.records[owner] = {'originals':{entity:'off'}}
+        cap = {'owner':owner,'device':'room-device','maximum_w':0,'resume_controls':{entity:'on'}}
+        self.source.capacity['coordination'] = {'caps':{'room-device':cap}}
+        self.source.refresh_capacity = AsyncMock()
+        self.source.capacity_update = AsyncMock()
+        effect = {'device':'room-device','possible_w':1000}
+        self.source.capacity_resume_effect = Mock(return_value=effect)
+        self.source.admit_import = Mock(side_effect=ControlDeadlineError('Waiting for import headroom'))
+        value = dict(device=owner,operation='apply',parameters=dict(start=physical.slot['start'],
+            models=physical.plan['device_models'],commands=physical.slot['device_commands'],
+            room_targets=physical.slot['room_targets'],room_control_targets=physical.slot['room_control_targets']))
+        denied = await self.source.capacity_intention(value)
+        self.assertTrue(denied['parameters']['heating_curtailed'])
+        self.source.capacity_update.assert_awaited_once_with('intention',value)
+        self.source.capacity_update.reset_mock()
+        self.source.admit_import.side_effect = None
+        self.assertEqual(await self.source.capacity_intention(value),value)
+        self.source.capacity_update.assert_any_await('remove_cap','room-device')
+        self.assertFalse(self.calls, 'resolving capacity demand cannot write equipment')
+
     async def test_lower_heating_target_checks_live_and_pending_settings(self):
         entity = 'climate.heater'
         self.source.report = self.rows.get

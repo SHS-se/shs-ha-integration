@@ -268,3 +268,39 @@ unchanged: they stay in Heat and receive the ambient-following setpoint.
 - Known limit: a room floor or a room override switches the unit by the room
   thermometer with the same 0.25 C deadband as a relay. No minimum run or pause
   is imposed here; the planner states the preference for fewer, longer runs.
+
+## Restored room controller targets — 5 December 2026
+
+The owner requested restoration of the varying room setpoint, including
+preheating, for every room. Each slot carries the configured mode and minimum
+in `room_targets`, and a separate finite `room_control_targets` value. The latter
+is the room controller's actual target, shown by its Number and used as the
+initial value for +/- overrides. It is not the native thermostat setting or a
+label attached to an unconstrained temperature forecast.
+
+Economic interval opportunities remain Boolean. A member with an ON opportunity
+maintains the compiled room target; an OFF member maintains the configured
+frost/setback/comfort minimum. Both use the existing 0.25 °C heating latch. An
+unexpectedly warm room therefore stops heating at its finite target. This
+supersedes the earlier rule that an economic ON bypasses any room target.
+Overrides replace both demands; cancellation and expiry restore the current
+slot's target, not the target from when the override began.
+
+The planner scores the actual floor-controlled thermal and electrical trace,
+then compiles the smallest existing 0.1 °C grid target that reproduces the
+selected economic opportunity trace. The proof includes the quarter's start,
+minute boundaries, delayed-heat peaks, final boundary and member latch state;
+the finite-target replay must have the same heat and electricity. Retained
+opportunities and targets stay paired, with the current minimum still enforced.
+All-OFF, summer, empirical and unmodelled room policies retain their configured
+minimum; they do not invent a preheat target. Summer disables economic preheat,
+not frost/setback protection. Physical import admission remains authoritative.
+
+The target is shared by the room's members and evaluated against its configured
+room thermometer/group. Equipment ambient temperature only translates a request
+for a resistive thermostat. Inverter room climates still receive Heat/Off only:
+their owner's native temperature setting is never written. Automatic room goals
+are not clipped to the manual editor's domain or the equipment's target grid.
+Missing or malformed room instructions/readings hold that room's last settings
+and report the existing actionable notice; other rooms continue. Restarts and
+source gaps do not change release or continuity behavior.

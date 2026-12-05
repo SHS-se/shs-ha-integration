@@ -50,7 +50,7 @@ class HeatingNumber(HeatingEntity, NumberEntity):
     @property
     def extra_state_attributes(self):
         return {key: self.row.get(key) for key in ('planned_target_c', 'applied_c', 'expires_at',
-                                                    'override_target_c', 'scheduled_heating', 'scheduled_room_mode', 'equipment_names',
+                                                    'override_target_c', 'scheduled_heating', 'scheduled_room_mode', 'scheduled_floor_c', 'equipment_names',
                                                     'relay_states', 'equipment_targets', 'equipment_states')}
 
     async def async_set_native_value(self, value):

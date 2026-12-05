@@ -988,6 +988,30 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn('planned_target_c', row)
                 self.assertNotIn('planned_room_target_c', row)
 
+    async def test_heating_projection_carries_the_compiled_goal_separately_from_floor_and_native_settings(self):
+        from unittest.mock import AsyncMock
+        engine = self.engine()
+        await engine.load()
+        await engine.activate()
+        keys = ('thermostat', 'relay')
+        engine.editor.devices = AsyncMock(return_value=[dict(key=key,name=key,planned=True,category='heating',
+            mode='controlling',permission={'controller_id':'device:'+key,'reason':None}) for key in keys])
+        options = engine.household.resolved_options()
+        options['device_control_mappings'] = {key:{'room_area_id':'room-a',
+            'control_type':'setpoint' if key=='thermostat' else 'switch_schedule'} for key in keys}
+        selected = {'room_members':{'room-a':list(keys)}}
+        slot = {'room_targets':{'room-a':{'mode':'low-temp','target_c':18}},
+            'room_control_targets':{'room-a':21.4}, 'device_commands':{
+                'thermostat':{'type':'heating_schedule','heating':True},
+                'relay':{'type':'switch_schedule','on_seconds':0}}}
+        with patch.object(engine.household,'resolved_options',return_value=options), \
+             patch.object(engine.household,'binding_plan_for',return_value=(selected,slot)):
+            await engine.project()
+        rows = self.published[-1]['execution_devices']
+        self.assertEqual([row['planned_room_target_c'] for row in rows],[21.4,21.4])
+        self.assertEqual([row['scheduled_floor_c'] for row in rows],[18,18])
+        self.assertEqual([row['scheduled_heating'] for row in rows],[True,False])
+
     async def test_pool_projects_separate_heater_and_pump_meter_readings(self):
         from unittest.mock import AsyncMock
         from shs_app.entities import project_entities
