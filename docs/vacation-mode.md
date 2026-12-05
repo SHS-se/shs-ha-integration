@@ -41,6 +41,10 @@ stored in UTC.
   for when it starts, and it asks again until a snapshot carries the change.
 - Nothing else changes: execution follows the accepted plan, and
   [control continuity](control-continuity.md) is as it was.
+- The plan says what it does for a vacation in two notes, `vacation_mode` and
+  `vacation_hot_water`. They are what the household asked for, so the app lists
+  them as routine (`shs_core/planning_warnings.py`) and never raises "Planning
+  needs attention" for them. A vacation that could not be read is still raised.
 
 ## Not built yet
 

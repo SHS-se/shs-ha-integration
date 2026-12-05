@@ -89,6 +89,16 @@ class AttentionSurfaceTests(unittest.TestCase):
         self.assertIn('Comparison failed', item['detail'])
         self.assertNotIn('execution_blocked',item)
 
+    def test_a_vacation_the_household_set_is_said_by_the_plan_and_never_raised(self):
+        from shs_core.planning_warnings import planning_warning, warning_attention, merge_warnings
+        notes=[planning_warning('vacation_mode','home','Vacation mode until 28 Dec, 18:00: Hall is held in Off mode.','Each room is warmed again in time.'),
+               planning_warning('vacation_hot_water','boiler','Boiler: off for the vacation.','The daily allowance is suspended.')]
+        self.assertEqual(warning_attention(notes), [])
+        self.assertEqual(merge_warnings(notes), sorted(notes, key=lambda note: note['scope']))
+        # A vacation that could not be read is still something to act on.
+        unreadable=planning_warning('vacation_unreadable','home','Vacation mode could not be read.','Planned as if none were set.')
+        self.assertEqual([item['key'] for item in warning_attention([*notes, unreadable])], ['planning-warning:home:vacation_unreadable'])
+
     def test_an_attention_item_is_built_from_persisted_state(self) -> None:
         """State that only a device exchange fills is empty on every restart.
 

@@ -7,6 +7,8 @@ ROUTINE_LEARNING_CODES = frozenset({
     'limited_idle_observations', 'limited_response_observations',
     'pool_empirical_service', 'boiler_power_estimated', 'baseline_ev_load_balanced',
     'house_limit_from_plan',
+    # A vacation the household set (docs/vacation-mode.md): what the plan does for it is said, not raised.
+    'vacation_mode', 'vacation_hot_water',
 })
 
 
