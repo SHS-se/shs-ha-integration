@@ -4074,6 +4074,11 @@ class Household:
             vacation["away"] = [[start.isoformat(), end.isoformat()] for start, end in home_days.spans
                                 if end >= captured - timedelta(days=40)]
         if vacation is not None:
+            # Switched on, off early or moved since this backend's last plan: the
+            # air conditioners then follow the new plan at once instead of
+            # finishing a run the last plan held (owner decision, 6 December 2026).
+            from .vacation import planned_for, planning_key
+            vacation["changed"] = not planned_for(self.vacation_submitted, planning_key(self.vacation), captured)
             # The household's own statement; the planner reads it and decides what it means.
             snapshot["vacation"] = vacation
         from .planning import build_operating_scope

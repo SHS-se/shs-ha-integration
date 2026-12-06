@@ -265,13 +265,17 @@ class SnapshotTests(unittest.IsolatedAsyncioTestCase):
 
         before = await self.snapshot(LEFT - timedelta(hours=1), record())
         self.assertEqual(set(self.base(before)), {at_home})
-        self.assertEqual(before['vacation'], {'revision': 1, 'enabled': False, 'start': None, 'end': None})
+        self.assertEqual(before['vacation'], {'revision': 1, 'enabled': False, 'start': None, 'end': None, 'changed': False})
         self.assertEqual(self.note(before), [])
 
         # Just left: the house as it has been is still the house at home, and nothing is said.
         leaving = await self.snapshot(LEFT + timedelta(minutes=30), on)
         self.assertEqual(set(self.base(leaving)), {at_home})
         self.assertEqual(leaving['vacation']['away'], [[iso(LEFT), iso(LEFT + timedelta(minutes=30))]])
+        # Switched on since this backend's last plan: the planner moves the air conditioners at once.
+        self.assertTrue(leaving['vacation']['changed'])
+        self.h.vacation_submitted = f"on|None|{iso(self.END)}"
+        self.assertFalse((await self.snapshot(LEFT + timedelta(minutes=45), on))['vacation']['changed'])
         self.assertEqual(self.note(leaving), [])
 
         # Two days before the end. Home Assistant has only empty days left.

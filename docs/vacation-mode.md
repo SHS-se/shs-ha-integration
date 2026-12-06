@@ -62,6 +62,18 @@ a plan made under a vacation that has since run to its end as planning for
 "off". Switching on, switching off before the end, or moving either moment
 still asks for a plan.
 
+## A vacation change moves the air conditioners at once
+
+Owner decision, 6 December 2026: every new plan keeps the previous plan's
+commands for its first hour. A heater still switches on and off at the newest
+plan's setpoint, but a planned air conditioner run heats at the unit's own
+setting, so after switching vacation on the TV room aircon kept heating a 23 °C
+room for an hour. The snapshot's vacation record now carries `changed`: true
+when vacation mode was switched on, off early or moved since this backend's
+last plan (`planned_for` in `shs_core/vacation.py`). The planner then releases
+the air conditioners, and only them, from the held hour. Heaters, pool,
+battery, car and hot water keep their hold.
+
 ## A day at home is forecast from days at home
 
 Owner decision, 5 December 2026: "labelling the days away is a good idea so
