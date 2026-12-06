@@ -75,6 +75,21 @@ def planning_key(value):
     return f"on|{value.get('start')}|{value.get('end')}"
 
 
+def planned_for(submitted, key, now):
+    """Whether a plan made under ``submitted`` already plans for the vacation as ``key`` says.
+
+    A plan knows a vacation's end and plans the quarters after it as normal,
+    so a vacation that ran to its end needs no new plan (owner decision,
+    6 December 2026). Switched off early, moved or switched on, it does.
+    """
+    if submitted == key:
+        return True
+    if key != 'off' or not isinstance(submitted, str) or not submitted.startswith('on|'):
+        return False
+    end = moment(submitted.rsplit('|', 1)[-1])
+    return end is not None and end <= now
+
+
 class VacationMode:
     def __init__(self, store, changed, *, now=utcnow):
         self.store, self.changed, self.now = store, changed, now

@@ -2169,7 +2169,7 @@ class Household:
         check = (pending or {}).get("repair_check")
         if not check or not isinstance(cursor, dict) or not history_repair.acknowledged(result, probes, pending):
             return cursor
-        cursor = dict(cursor, probe_evidence=history_repair.progress(cursor.get("probe_evidence") or {}, check, end))
+        cursor = dict(cursor, probe_evidence=history_repair.progress(cursor.get("probe_evidence") or {}, check, self.ports.utcnow()))
         await self._history_ledger.commit(pending.get("repair_ledger") or {}, end)
         self.note_history_repair(cursor["probe_evidence"], check)
         return cursor

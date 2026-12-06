@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import unittest
 
 sys.path.append(str(Path(__file__).parents[1] / 'custom_components' / 'shs_energy'))
-from shs_core.vacation import AWAY_KEPT, VacationMode, began, empty, moment, planning_key, snapshot_value, vacation_active
+from shs_core.vacation import AWAY_KEPT, VacationMode, began, empty, moment, planned_for, planning_key, snapshot_value, vacation_active
 from test_execution_mode_select import load_adapter
 
 NOW = datetime(2026, 12, 20, 9, 0, tzinfo=timezone.utc)
@@ -86,6 +86,15 @@ class RecordTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(record.value['enabled'])
         self.assertEqual(record.value['revision'], 5)
         self.assertEqual(store.value, record.value)
+
+    def test_a_plan_already_plans_for_a_vacation_that_ran_to_its_end(self):
+        key = f"on|{iso(-24)}|{iso(0)}"
+        self.assertTrue(planned_for(key, 'off', NOW))
+        self.assertTrue(planned_for(key, key, NOW))
+        self.assertFalse(planned_for(key, 'off', NOW - timedelta(minutes=1)), "switched off early")
+        self.assertFalse(planned_for('off', key, NOW), "switched on")
+        self.assertFalse(planned_for(f"on|{iso(-24)}|None", 'off', NOW), "no end: it never runs out")
+        self.assertFalse(planned_for(key, f"on|{iso(-24)}|{iso(5)}", NOW), "moved")
 
     async def test_it_remembers_when_the_home_was_empty(self):
         """Forecasts for a day at home are learned from days at home (home_days.py)."""

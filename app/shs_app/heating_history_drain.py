@@ -150,7 +150,7 @@ class HeatingHistoryDrain:
                 evidence = deepcopy(pending['probe_evidence'])
                 history_repair.settle(evidence, history_repair.BASELINE if check['baseline'] else history_repair.REPAIR,
                                       *check['window'])
-                cursor['probe_evidence'] = history_repair.progress(evidence, check, end)
+                cursor['probe_evidence'] = history_repair.progress(evidence, check, h.ports.utcnow())
                 stored['heating_history_cursor'] = cursor
                 await h._store.async_save(stored)
             ledger = getattr(h, '_history_ledger', None)

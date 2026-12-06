@@ -30,7 +30,7 @@ from shs_core.runtime_projection import runtime_projection
 from .retention import RecentVerification
 from shs_core.verification_storage import VerificationStorage
 from shs_core.home_days import HomeDays
-from shs_core.vacation import planning_key
+from shs_core.vacation import planned_for, planning_key
 
 from .gateway_client import GatewayClient, GatewayDisconnected
 from .migration_export import file_digest
@@ -800,20 +800,21 @@ class AppEngine:
         for household in self.households.values():
             household.vacation = value
         key = planning_key(value)
-        if key == self._vacation_requested or all(h.vacation_submitted == key for h in self.households.values()):
+        now = datetime.now(timezone.utc)
+        if key == self._vacation_requested or all(planned_for(h.vacation_submitted, key, now) for h in self.households.values()):
             return
         self._vacation_requested = key
         for environment, household in self.households.items():
-            if household.vacation_submitted != key:
+            if not planned_for(household.vacation_submitted, key, now):
                 self.spawn(self.cloud_job(environment, lambda h=household: self.vacation_plan(h, key), stage='upload'),
                     'vacation_replan_'+environment)
 
     async def vacation_plan(self, h, key, *, wait=30, longest=900):
         """Ask until a snapshot carries the change: a plan already being made was captured before it."""
-        while planning_key(h.vacation) == key and h.vacation_submitted != key:
+        while planning_key(h.vacation) == key and not planned_for(h.vacation_submitted, key, datetime.now(timezone.utc)):
             h._plan_configuration_changed = True
             await self.request_plan(h)
-            if h.vacation_submitted != key:
+            if not planned_for(h.vacation_submitted, key, datetime.now(timezone.utc)):
                 await asyncio.sleep(wait)
                 wait = min(longest, wait * 2)
 

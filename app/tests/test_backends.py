@@ -337,6 +337,23 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(engine.spawned),2,'Switching it off is a change too')
         for _name,work in engine.spawned:work.close()
 
+    async def test_a_vacation_that_runs_to_its_end_asks_for_no_plan(self):
+        """The plan made when it was switched on already plans the quarters after its end."""
+        from datetime import datetime, timedelta, timezone
+        ended=(datetime.now(timezone.utc)-timedelta(minutes=1)).isoformat()
+        key=f'on|None|{ended}'
+        h=SimpleNamespace(vacation=None,vacation_submitted=key,_plan_configuration_changed=False)
+        engine=self.vacation_engine(test=h)
+        engine.vacation_seen({'revision':5,'enabled':False,'start':None,'end':ended})
+        self.assertEqual(engine.spawned,[])
+        # Switched off before its end, the plan still holds the house in vacation: a new one is asked for.
+        later=(datetime.now(timezone.utc)+timedelta(hours=5)).isoformat()
+        early=SimpleNamespace(vacation=None,vacation_submitted=f'on|None|{later}',_plan_configuration_changed=False)
+        engine=self.vacation_engine(test=early)
+        engine.vacation_seen({'revision':5,'enabled':False,'start':None,'end':later})
+        self.assertEqual(len(engine.spawned),1)
+        for _name,work in engine.spawned:work.close()
+
     async def test_a_change_made_while_the_app_was_stopped_is_planned_when_it_starts(self):
         on={'revision':3,'enabled':True,'start':None,'end':None}
         current=SimpleNamespace(vacation=None,vacation_submitted='on|None|None',_plan_configuration_changed=False)

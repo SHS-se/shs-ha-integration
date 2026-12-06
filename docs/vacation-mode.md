@@ -52,6 +52,16 @@ is kept and begins remembering.
   them as routine (`shs_core/planning_warnings.py`) and never raises "Planning
   needs attention" for them. A vacation that could not be read is still raised.
 
+## A vacation that runs to its end asks for no plan
+
+Owner decision, 6 December 2026, on asking why a vacation and the normal plan
+were each sent: "Why doesn't the vacation plan just replace the normal plan,
+and vice versa?" A plan already knows the vacation's end and plans the
+quarters after it as normal, so `planned_for` (`shs_core/vacation.py`) counts
+a plan made under a vacation that has since run to its end as planning for
+"off". Switching on, switching off before the end, or moving either moment
+still asks for a plan.
+
 ## A day at home is forecast from days at home
 
 Owner decision, 5 December 2026: "labelling the days away is a good idea so
