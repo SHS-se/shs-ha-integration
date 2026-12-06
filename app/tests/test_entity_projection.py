@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock
 from shs_core.native_configuration import native_options
-from shs_app.entities import EntityContext, project_modes
+from shs_app.entities import EntityContext, history_repair_sensor, project_modes
 
 ROOT=Path(__file__).parents[2]/'custom_components/shs_energy'
 
@@ -51,6 +51,22 @@ class EntityProjectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(second['0']['mode'],'control_verification')
         self.assertEqual(household.resolved_options.call_count,2)
         self.assertEqual(first['0']['mode'],'controlling')
+
+    def test_history_repair_sensor_shows_what_is_outstanding_for_each_backend(self):
+        production = {'outstanding_days': 2.5, 'baseline_outstanding_days': 0.0, 'sent_days': 0.1}
+        engine = SimpleNamespace(environment='production', households={
+            'production': SimpleNamespace(history_repair=production), 'test': SimpleNamespace(history_repair={})})
+        context = SimpleNamespace(entry=SimpleNamespace(entry_id='home'))
+        catalogue, values = [], {}
+        history_repair_sensor(engine, context, catalogue, values)
+        self.assertEqual(catalogue, [dict(unique_id='home_history_repair', name='History repair outstanding',
+            device_class='duration', native_unit_of_measurement='d', entity_category='diagnostic', suggested_display_precision=1)])
+        self.assertEqual(values['home_history_repair'], dict(value=2.5, available=True, attributes={
+            'backends': {'production': production, 'test': {}}, 'controlling_backend': 'production'}))
+        # Before any backend has looked, nothing is claimed.
+        values = {}
+        history_repair_sensor(SimpleNamespace(households={'test': SimpleNamespace(history_repair={})}), context, [], values)
+        self.assertEqual((values['home_history_repair']['value'], values['home_history_repair']['available']), (None, False))
 
     async def test_catalogue_survives_app_and_ha_restart_with_unavailable_values(self):
         module=load('gateway_projection.py',dict(asyncio=asyncio,deepcopy=deepcopy,logging=logging,

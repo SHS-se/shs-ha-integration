@@ -84,3 +84,5 @@ class HouseholdPorts:
     # The house's keeper of the quarters at home that Home Assistant has since
     # forgotten (home_days.HomeDays). A host that gives none keeps them in memory.
     home_days: Any = None
+    # This backend's ledger of the hours a history repair checked (history_repair.HistoryLedger store).
+    history_ledger: Any = None

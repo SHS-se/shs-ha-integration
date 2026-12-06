@@ -287,6 +287,55 @@ class HistoryDrainTests(unittest.IsolatedAsyncioTestCase):
         await self.new_drain().step()
         self.assertEqual((await self.store().async_load())['heating_history_cursor']['probe_evidence']['repair_windows'],[])
 
+    async def repair_rig(self, *, sent, behind=False):
+        """A repair step whose check found ``sent`` hours that differ (history_repair.py)."""
+        start = (self.end - timedelta(days=9)).isoformat()
+        finish = (self.end - timedelta(days=9) + timedelta(hours=12)).isoformat()
+        stored = await self.h._store.async_load()
+        for room in stored['heating_history_cursor']['rooms'].values():
+            room['before'] = (self.end - timedelta(days=400)).isoformat() if not behind else self.old
+        stored['heating_history_cursor']['probe_evidence'] = {'repair_windows': [[start, finish]]}
+        await self.h._store.async_save(stored)
+        self.h._history_ledger = SimpleNamespace(commit=AsyncMock())
+        self.h.note_history_repair = Mock()
+        self.h.settle_history_check = AsyncMock(side_effect=lambda cursor, *_: cursor)
+        check = {'window': [start, finish], 'baseline': False, 'checked': 12, 'unchanged': 12 - sent, 'sent': sent}
+        async def capture(options, devices, end, cursor, **kwargs):
+            self.cursor_inputs.append(kwargs)
+            rooms = deepcopy(cursor['rooms'])
+            rows = [{'room_key': room, 'source_key': room, 'hour': 'recent'} for room in rooms]
+            return rows, [], {'rooms': rooms, 'deferred_rooms': [],
+                'probe_evidence': {'repair_windows': [[start, finish]]},
+                'probe_capture': {'windows': [[start, finish]], 'read_failed_windows': [], 'repair_window': [start, finish]},
+                'repair_check': check, 'repair_ledger': {start: 'f' * 12}}
+        self.h._heating_history_upload = capture
+        return start, finish
+
+    async def test_a_repair_step_with_nothing_that_differs_uploads_nothing_and_is_settled_here(self):
+        await self.repair_rig(sent=0)
+        self.assertFalse(await self.drain.step())
+        self.assertEqual(self.bodies, [])
+        evidence = (await self.store().async_load())['heating_history_cursor']['probe_evidence']
+        self.assertEqual(evidence['repair_windows'], [])
+        self.assertEqual(evidence['repair_progress']['unchanged_hours'], 12)
+        self.h._history_ledger.commit.assert_awaited_once()
+        self.assertEqual(self.h.note_history_repair.call_args.args[1]['sent'], 0)
+        # The drain reads the repair in longer steps than the routine exchange.
+        self.assertEqual(self.cursor_inputs[-1]['check_hours'], 12)
+
+    async def test_a_repair_step_with_hours_that_differ_uploads_them(self):
+        await self.repair_rig(sent=2)
+        await self.drain.step()
+        self.assertEqual(len(self.bodies), 1)
+        # Counting the check and the ledger are the household's, after the receipt.
+        self.h.settle_history_check.assert_awaited_once()
+        self.h._history_ledger.commit.assert_not_awaited()
+
+    async def test_a_room_still_sending_its_own_history_is_uploaded_whatever_the_repair_found(self):
+        await self.repair_rig(sent=0, behind=True)
+        await self.drain.step()
+        self.assertEqual(len(self.bodies), 1)
+
     async def test_real_controller_execution_journal_does_not_wait_for_history_io(self):
         self.h.control_authority=True
         self.h.resolved_options=lambda:{'device_modes':{'$ev':'controlling'}}

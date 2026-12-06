@@ -168,6 +168,7 @@ from .readings import daily_category_readings
 from .heating_history import (capture_heating_history, HeatingRoomBinding, HeatingHistoryCapture,
                               HeatingHistorySources, heating_history_sources, heating_history_window, heating_recent_window, accepted_heating_cursor, queue_probe_repair, next_probe_repair, probe_repair_windows)
 from .room_humidity import humidity_sensors, capture_room_humidity, accepted_humidity_cursor
+from . import history_repair
 from .heating_lineage import validate_heating_lineage, heating_source_segments, heating_lineage_revision, matching_heating_assignments, with_room_thermometers
 from .room_thermometers import (present_key, wire as room_thermometer_wire, timeline as room_thermometer_timeline,
     changed_from as room_thermometers_changed_from, normalised as room_thermometer_lists,
@@ -315,6 +316,11 @@ class Household:
         # only until a restart.
         from .home_days import HomeDays
         self._home_days = getattr(ports, 'home_days', None) or HomeDays()
+        # What this backend confirmed for each hour a history repair checked
+        # (history_repair.py), and what is still outstanding.
+        self._history_ledger = history_repair.HistoryLedger(getattr(ports, 'history_ledger', None))
+        self.history_repair: dict[str, Any] = {}
+        self._history_repair_published = 0.0
         # The most each energy counter's equipment can draw, W, and the newest
         # catch-up whose stall may reach back past the quarters just read.
         self._counter_bounds_w: dict[str, float] = {}
@@ -1849,8 +1855,13 @@ class Household:
             group_memory=group_memory,
         )
 
-    async def _heating_history_upload(self, options, devices, end, cursor, *, include_history=True, lineage=None, stored=None):
-        """Capture native heating evidence without modifying legacy actuals."""
+    async def _heating_history_upload(self, options, devices, end, cursor, *, include_history=True, lineage=None, stored=None,
+                                      check_hours=None):
+        """Capture native heating evidence without modifying legacy actuals.
+
+        ``check_hours`` is the longest stretch of a repair read at once when the
+        ledger knows every hour of it: only the hours that differ are uploaded.
+        """
         from .configuration_schema import shared_devices
         thermometers = self._room_thermometers()
         further = self._room_groups()
@@ -2041,23 +2052,45 @@ class Household:
                     repair_from = max(repair_from, min(whole, thermometers_differ.replace(minute=0, second=0, microsecond=0)))
                 covered = bool(changed_rooms) and not uncovered
                 if repair_from < whole and not covered:
-                    queue_probe_repair(evidence, repair_from.isoformat(), whole.isoformat())
+                    history_repair.queue(evidence, history_repair.REPAIR, repair_from.isoformat(), whole.isoformat(), end)
             evidence["topology_signature"] = signature
             evidence["topology_parts"] = parts
         except HouseholdReadError as error:
             _LOGGER.warning("Heating probe topology unavailable: %s", error)
-        repair_window = None
+        repair_window = baseline_window = None
         if include_history and topology_available:
             hours = max(1, min(24, 256 // (4 * len(sources.bindings))))
+            repair_ledger = self._history_ledger
+            await repair_ledger.load()
+            whole = end.replace(minute=0, second=0, microsecond=0)
+            # The baseline is read by the history drain alone, never by the
+            # routine exchange, which has planning to finish in its time.
+            if (check_hours and not len(repair_ledger) and "ledger_baseline" not in evidence
+                    and not history_repair.windows(evidence, history_repair.REPAIR)
+                    and history_repair.rooms_settled(cursor, end)):
+                # Once: read the retained history through to learn what this
+                # backend holds, uploading nothing (history_repair.py).
+                history_repair.queue(evidence, history_repair.BASELINE, (whole - timedelta(days=400)).isoformat(),
+                                     (whole - timedelta(days=history_repair.RECENT_DAYS)).isoformat(), end)
+                evidence["ledger_baseline"] = end.isoformat()
+            longest = max(hours, check_hours or hours)
             repair = next_probe_repair(evidence, end, hours)
             if repair:
-                repair_start, repair_end = repair
-                repair_window = [repair_start.isoformat(), repair_end.isoformat()]
-                windows.setdefault((repair_start, repair_end), []).extend(sources.bindings)
+                longer = next_probe_repair(evidence, end, longest) if longest > hours else None
+                if longer and repair_ledger.covers(*longer):
+                    repair = longer
+                repair_window = [repair[0].isoformat(), repair[1].isoformat()]
+            elif check_hours:
+                repair = history_repair.next_window(evidence, history_repair.BASELINE, end, longest)
+                if repair:
+                    baseline_window = [repair[0].isoformat(), repair[1].isoformat()]
+            if repair:
+                windows.setdefault(repair, []).extend(sources.bindings)
         pending["probe_evidence"] = evidence
         failed_windows = []
         pending["probe_capture"] = {"windows":[[start.isoformat(),finish.isoformat()] for start,finish in windows],
-            "read_failed_windows":failed_windows, "repair_window":repair_window}
+            "read_failed_windows":failed_windows, "repair_window":repair_window,
+            **({"baseline_window": baseline_window} if baseline_window else {})}
         segments = [(segment, {binding.room_key for binding in bindings}, [start.isoformat(),finish.isoformat()])
             for (start, finish), bindings in windows.items()
             for segment in heating_source_segments(sources, lineage, start, finish)]
@@ -2116,7 +2149,47 @@ class Household:
             self.room_thermometer_group_status.clear()
             self.room_thermometer_group_status.update(latest)
             self.ports.publish()
-        return list(rows.values()), list(probe_rows.values()), pending
+        rows, probe_rows = list(rows.values()), list(probe_rows.values())
+        check = repair_window or baseline_window
+        if check:
+            # Only the hours that differ from what this backend confirmed are uploaded.
+            others = [window for window in pending["probe_capture"]["windows"] if window != check]
+            hours = history_repair.checked_hours(check, others, end)
+            prints = history_repair.hour_fingerprints(rows, probe_rows, hours)
+            same = {at for at, value in prints.items()
+                    if baseline_window or self._history_ledger.known(at) == value}
+            rows, probe_rows = history_repair.without_hours(rows, same), history_repair.without_hours(probe_rows, same)
+            pending["repair_check"] = {"window": check, "baseline": bool(baseline_window), "checked": len(hours),
+                                       "unchanged": len(same), "sent": len(hours) - len(same)}
+            pending["repair_ledger"] = prints
+        return rows, probe_rows, pending
+
+    async def settle_history_check(self, cursor, result, probes, pending, end):
+        """After an upload: count the check and remember what the backend now holds for its hours."""
+        check = (pending or {}).get("repair_check")
+        if not check or not isinstance(cursor, dict) or not history_repair.acknowledged(result, probes, pending):
+            return cursor
+        cursor = dict(cursor, probe_evidence=history_repair.progress(cursor.get("probe_evidence") or {}, check, end))
+        await self._history_ledger.commit(pending.get("repair_ledger") or {}, end)
+        self.note_history_repair(cursor["probe_evidence"], check)
+        return cursor
+
+    def note_history_repair(self, evidence, check=None):
+        """Keep the sensor and the log up to date with what is still outstanding."""
+        view = history_repair.status(evidence, len(self._history_ledger) if self._history_ledger.hours is not None else None)
+        if check:
+            _LOGGER.info("History repair: %s days outstanding%s; checked %s hours from %s, %s unchanged, %s sent",
+                         view["outstanding_days"],
+                         f", baseline {view['baseline_outstanding_days']} days" if view["baseline_outstanding_days"] else "",
+                         check["checked"], check["window"][0], check["unchanged"], check["sent"])
+        if view == self.history_repair:
+            return
+        self.history_repair = view
+        now = self.ports.utcnow().timestamp()
+        # At most every half minute while it moves; at once when nothing is left.
+        if now - self._history_repair_published >= 30 or not (view["outstanding_days"] or view["baseline_outstanding_days"]):
+            self._history_repair_published = now
+            self.ports.publish()
 
     async def _outdoor_temperature_quarters(
         self, options: dict[str, Any], start: datetime, end: datetime
@@ -4997,6 +5070,8 @@ class Household:
             accepted_cursor = accepted_heating_cursor(result, heating_observations, pending_heating_history,
                 stored.get("heating_history_cursor"), probe_observations=heating_probe_observations)
             if accepted_cursor is not None:
+                accepted_cursor = await self.settle_history_check(accepted_cursor, result, heating_probe_observations,
+                                                                  pending_heating_history, complete_end)
                 stored["heating_history_cursor"] = accepted_cursor
             if pending_heating_history is not None and heating_observations is not None:
                 complete = (accepted_cursor is not None and accepted_cursor.get("rooms") == pending_heating_history.get("rooms")

@@ -272,8 +272,14 @@ def accepted_heating_cursor(result, submitted, pending, previous=None, *, probe_
         repaired = captured.get("repair_window")
         if ack and repaired and repaired not in failures:
             settle_probe_repair(evidence, *repaired)
+        # The baseline uploads nothing, so a failure leaves it outstanding to be read again (history_repair.py).
+        baseline = captured.get("baseline_window")
+        if ack and baseline and baseline not in failures:
+            from .history_repair import BASELINE, settle
+            settle(evidence, BASELINE, *baseline)
         for start, end in failures:
-            queue_probe_repair(evidence, start, end)
+            if [start, end] != baseline:
+                queue_probe_repair(evidence, start, end)
         # Auxiliary progress is independent of thermal source acceptance.
         return {"rooms": rooms, "probe_evidence": evidence}
     return {"rooms": rooms} if advanced else None
