@@ -246,7 +246,9 @@ class OverrideEntityTests(IsolatedAsyncioTestCase):
         self.ends = (datetime.now(timezone.utc) + timedelta(minutes=40)).isoformat()
         self.overrides = {}
         self.service = SimpleNamespace(device_override=lambda owner: self.overrides.get(owner),
-                                       set_device_override_minutes=AsyncMock())
+                                       set_device_override_minutes=AsyncMock(),
+                                       device_override_duration=lambda owner: 60,
+                                       set_device_override_duration=AsyncMock())
         devices = [
             {'key': 'aircon', 'name': 'Living room aircon', 'planned': True, 'category': 'heating',
              'room_area_id': 'living_room', 'room_name': 'Living Room',
@@ -264,6 +266,7 @@ class OverrideEntityTests(IsolatedAsyncioTestCase):
             'NumberEntity': object, 'SensorEntity': object, 'ceil': __import__('math').ceil,
             'SensorDeviceClass': SimpleNamespace(TIMESTAMP='timestamp'),
             'NumberDeviceClass': SimpleNamespace(DURATION='duration'), 'NumberMode': SimpleNamespace(BOX='box'),
+            'EntityCategory': SimpleNamespace(CONFIG='config'),
             'datetime': datetime, 'timedelta': timedelta})
 
     def test_only_executed_devices_other_than_the_battery_get_controls(self):
@@ -296,6 +299,51 @@ class OverrideEntityTests(IsolatedAsyncioTestCase):
         self.service.set_device_override_minutes.assert_awaited_once_with('device:aircon', 0)
         self.entry.runtime_data.online = False
         self.assertFalse(ends.available)
+
+    async def test_the_override_duration_is_always_available_and_defaults_to_an_hour(self):
+        row = self.module.overridable_devices(self.entry)['device:aircon']
+        duration = self.module.DeviceOverrideDuration(self.entry, 'device:aircon', row)
+        self.assertEqual(duration._attr_translation_key, 'heater_override_duration')
+        self.assertEqual(duration._attr_entity_category, 'config')
+        self.assertTrue(duration.available, 'a setting, not an override')
+        self.assertEqual(duration.native_value, 60)
+        await duration.async_set_native_value(90)
+        self.service.set_device_override_duration.assert_awaited_once_with('device:aircon', 90)
+
+
+class OverrideDurationTests(IsolatedAsyncioTestCase):
+    """One Override duration per device, 60 minutes unless set; it survives restarts."""
+
+    async def asyncSetUp(self):
+        from shs_core.heating_overrides import HeatingOverrides
+        self.HeatingOverrides = HeatingOverrides
+        self.store = heating_fixtures.Store()
+        self.clock = datetime.now(timezone.utc)
+        self.changed = Mock()
+        self.book = HeatingOverrides(self.store, self.changed, now=lambda: self.clock)
+        self.addCleanup(self.book.close)
+
+    async def test_the_default_is_an_hour_and_a_set_duration_is_kept_across_a_restart(self):
+        self.assertEqual(self.book.duration(['device:aircon']), DEFAULT_MINUTES)
+        await self.book.set_duration(['device:aircon'], 90)
+        self.changed.assert_called()
+        restarted = self.HeatingOverrides(self.store, Mock(), now=lambda: self.clock)
+        self.addCleanup(restarted.close)
+        await restarted.load()
+        self.assertEqual(restarted.duration(['device:aircon']), 90)
+        await restarted.set_duration(['device:aircon'], DEFAULT_MINUTES)
+        self.assertNotIn('device:aircon', restarted.value.get('durations', {}))
+
+    async def test_a_room_override_lasts_its_heaters_longest_duration(self):
+        await self.book.set_duration(['device:floor'], 30)
+        await self.book.set_duration(['device:towel'], 120)
+        self.assertEqual(self.book.duration(['device:floor', 'device:towel']), 120)
+        self.assertEqual(self.book.duration(['device:floor']), 30)
+
+    async def test_a_duration_outside_a_week_or_not_whole_is_refused(self):
+        for value in (0, 10081, 1.5, float('nan')):
+            with self.assertRaises(ValueError):
+                await self.book.set_duration(['device:aircon'], value)
 
 
 if __name__ == '__main__':

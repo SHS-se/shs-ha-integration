@@ -5,7 +5,7 @@ from homeassistant.components.number import NumberDeviceClass, NumberEntity, Num
 
 from .heating_entities import HeatingEntity, setup_heating_entities
 from .ev_override_entities import EvOverrideEntity, setup_ev_override_entities
-from .override_entities import DeviceOverrideTime, setup_override_entities
+from .override_entities import DeviceOverrideDuration, DeviceOverrideTime, setup_override_entities
 
 
 class HeatingNumber(HeatingEntity, NumberEntity):
@@ -84,9 +84,23 @@ class EvOverrideNumber(EvOverrideEntity, NumberEntity):
         await self.change(value)
 
 
+def remove_room_override_time(hass, entry):
+    """Retire the room Override time numbers (11 December 2026): each device's
+    Override duration replaces them (docs/control-continuity.md)."""
+    from homeassistant.helpers import entity_registry as er
+    from .shs_core.const import DOMAIN
+    registry = er.async_get(hass)
+    prefix = f'{entry.entry_id}_heating_'
+    for registered in er.async_entries_for_config_entry(registry, entry.entry_id):
+        if (registered.domain == 'number' and registered.platform == DOMAIN
+                and registered.unique_id.startswith(prefix) and registered.unique_id.endswith('_minutes')):
+            registry.async_remove(registered.entity_id)
+
+
 async def async_setup_entry(hass, entry, async_add_entities):
-    await setup_heating_entities(hass, entry, lambda entry, owner, row: [
-        HeatingNumber(entry, owner, row, field) for field in ('target', 'minutes')])
+    remove_room_override_time(hass, entry)
+    await setup_heating_entities(hass, entry, lambda entry, owner, row: [HeatingNumber(entry, owner, row, 'target')])
     await setup_ev_override_entities(hass, entry, lambda entry: [
         EvOverrideNumber(entry, field) for field in ('target', 'hours')], async_add_entities)
     await setup_override_entities(hass, entry, async_add_entities, DeviceOverrideTime)
+    await setup_override_entities(hass, entry, async_add_entities, DeviceOverrideDuration)

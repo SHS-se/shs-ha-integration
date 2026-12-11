@@ -10,6 +10,8 @@ from .operating_modes import device_mode
 
 
 DEFAULT_MINUTES = 60
+# A device's override duration is set in whole minutes, at most a week.
+MAX_MINUTES = 7 * 24 * 60
 
 
 def utcnow():
@@ -118,6 +120,43 @@ class HeatingOverrides:
             await self.store.async_save(updated)
             self.value = updated
 
+    def duration(self, owners):
+        """Minutes an override of these devices lasts: each device's Override duration.
+
+        User requirement, 11 December 2026: one duration per device, 60 minutes
+        unless the user sets another, for every override of every device. A room
+        override of several heaters lasts the longest of theirs.
+        """
+        durations = self.value.get('durations', {})
+        return max((durations.get(owner, DEFAULT_MINUTES) for owner in owners), default=DEFAULT_MINUTES)
+
+    @staticmethod
+    def checked_minutes(value):
+        if (type(value) not in (int, float) or not isfinite(value) or value < 1 or value > MAX_MINUTES
+                or not float(value).is_integer()):
+            raise ValueError(f'Enter a whole number of minutes from 1 to {MAX_MINUTES}')
+        return int(value)
+
+    async def set_duration(self, owners, value):
+        """Set the Override duration of these devices; a running override keeps its end."""
+        minutes = self.checked_minutes(value)
+        async with self.lock:
+            new = deepcopy(self.value)
+            durations = new.setdefault('durations', {})
+            for owner in owners:
+                if minutes == DEFAULT_MINUTES:
+                    durations.pop(owner, None)
+                else:
+                    durations[owner] = minutes
+            if new == self.value:
+                return new
+            new['revision'] += 1
+            await self.store.async_save(new)
+            self.value = new
+            if not self.closed:
+                self.changed()
+            return new
+
     def schedule_expiry(self):
         self.cancel_expiry()
         if self.closed:
@@ -157,6 +196,7 @@ class HeatingOverrides:
                 if not equipment or type(owner) is not str:
                     raise ValueError('This heating zone has no available temperature control')
                 binding, lower, upper = equipment
+                owners = list(binding) if isinstance(binding, dict) else [owner]
                 now = self.now()
                 active = (active_room_heating(new, owner, now) if isinstance(binding, dict)
                           else active_heating(new, options, owner, now))
@@ -171,19 +211,23 @@ class HeatingOverrides:
                     if not active:
                         # Newest wins against a car charge override (docs/ev-charge-override.md).
                         row['started_at'] = now.isoformat()
+                    # A room override lasts its heaters' Override duration (11 December 2026).
+                    row.pop('minutes', None)
                     row['expires_at'] = (active['expires_at'] if active else
-                        (now + timedelta(minutes=row.get('minutes', DEFAULT_MINUTES))).isoformat())
+                        (now + timedelta(minutes=self.duration(owners))).isoformat())
                 elif field == 'minutes':
-                    if type(value) not in (int, float) or not isfinite(value) or value < 1 or not float(value).is_integer():
-                        raise ValueError('Enter a whole number of minutes of at least 1')
-                    try:
-                        end = now + timedelta(minutes=value)
-                    except OverflowError as error:
-                        raise ValueError('The duration is too large') from error
+                    minutes = self.checked_minutes(value)
                     if active:
-                        row['expires_at'] = end.isoformat()
+                        row['expires_at'] = (now + timedelta(minutes=minutes)).isoformat()
                     else:
-                        row['minutes'] = int(value)
+                        # With no override running, the time is the heaters' Override duration.
+                        durations = new.setdefault('durations', {})
+                        for member in owners:
+                            if minutes == DEFAULT_MINUTES:
+                                durations.pop(member, None)
+                            else:
+                                durations[member] = minutes
+                        row.pop('minutes', None)
                 elif field == 'resume' and value is None:
                     row.pop('expires_at', None)
                     row.pop('target_c', None)

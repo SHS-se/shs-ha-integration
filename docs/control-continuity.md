@@ -91,9 +91,14 @@ a scene or Node-RED. The rule is the same for every device SHS executes:
   leaves it exactly as it was changed. That includes the mode, the setpoint and
   modes SHS never uses, such as Cool or Fan only on an aircon. The status is
   `manual` with the time control resumes.
-- **The override time** is the room's *Override time* for a heater in a room,
-  60 minutes by default, and 60 minutes for every other device. A further
-  outside change during the override starts the time again.
+- **The override time** is the device's own **Override duration**: 60 minutes
+  unless the user sets another value on that device. It is a setting each
+  Controlling device has, kept in the gateway's heating record so it survives
+  restarts. The dashboard's - and + step the remaining time by the same
+  duration. A further outside change during the override starts the time
+  again. A room setpoint override lasts the longest Override duration of the
+  room's heaters. The room-level *Override time* number is retired; with no
+  override running, setting a room's minutes sets its heaters' durations.
 - **Ending.** When the time runs out, or the device's **override time** is
   set to 0, SHS accepts the device as it was left. It resumes the plan from
   there with its normal admitted commands. A room heat pump left in a mode
@@ -104,7 +109,9 @@ a scene or Node-RED. The rule is the same for every device SHS executes:
   unavailable unless the device is overridden. The user removed the separate
   End override button the same day: stepping the time down to 0 is enough.
 - **Not a release.** Ownership and the captured baseline stay journalled. The
-  override survives restarts. The execution-mode select, exclusion and a
+  override and its end time survive restarts: an override still running
+  resumes its hold, and one that ended while Home Assistant was down ends at
+  the first evaluation. The execution-mode select, exclusion and a
   configured manual-override entity release as before.
 - **SHS's own writes are not outside changes.** A setting SHS sent less than 90
   seconds ago may still be landing. A mismatch in that window is still switched

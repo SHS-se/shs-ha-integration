@@ -25,7 +25,7 @@ from .device_commands import actuator_targets, execution_setup_errors, slot_comm
 from .hot_water import is_hot_water, heating_permission, hot_water_setup_errors, HotWaterConfigurationError
 from .device_controls import device_planning_path, pool_control_errors, pool_control_mapping, planning_path
 from .device_controls import pool_requested_w, pool_permission
-from .heating_overrides import DEFAULT_MINUTES, heating_binding, heating_room, relay_heat, room_temperature
+from .heating_overrides import DEFAULT_MINUTES, heating_binding, relay_heat, room_temperature
 from .ev_charge_override import (URGENT_SLACK_H, capacity_kwh, charge_need_kwh, efficiency,
                                  override_current, override_slack_h)
 
@@ -442,12 +442,9 @@ class DeviceOperations:
         """The host refreshes override controls; the base class has none."""
 
     def manual_override_minutes(self, device, options):
-        """A heater's room Override time, otherwise the default."""
+        """The device's Override duration: 60 minutes unless the user set another."""
         heating = getattr(self, 'heating', None)
-        if heating is not None and device.startswith('device:'):
-            row = heating.value.get('zones', {}).get(heating_room(options, device), {})
-            return int(row.get('minutes', DEFAULT_MINUTES))
-        return DEFAULT_MINUTES
+        return heating.duration([device]) if heating is not None else DEFAULT_MINUTES
 
     def manual_override_reading(self, entity):
         """What an outside change is judged by: the mode and setpoint of a climate entity."""

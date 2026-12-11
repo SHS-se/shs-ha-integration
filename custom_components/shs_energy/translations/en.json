@@ -164,6 +164,12 @@
       },
       "heater_override_time": {
         "name": "{device} override time"
+      },
+      "override_duration": {
+        "name": "Override duration"
+      },
+      "heater_override_duration": {
+        "name": "{device} override duration"
       }
     },
     "button": {

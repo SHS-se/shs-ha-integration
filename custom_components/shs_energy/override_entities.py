@@ -4,7 +4,9 @@ User requirement, 11 December 2026 (docs/control-continuity.md): a change made
 outside SHS starts a timed override of that one device. Both controls are on the
 device's own page beside its execution-mode select, and are unavailable unless
 that device is overridden. Setting the override time to 0 ends the override;
-there is no separate End override button (removed the same day).
+there is no separate End override button (removed the same day). Each device
+also has an Override duration setting, 60 minutes by default: how long an
+override lasts, and what the dashboard's - and + step by.
 """
 from datetime import datetime, timedelta
 from math import ceil
@@ -12,6 +14,7 @@ from math import ceil
 from homeassistant.components.number import NumberDeviceClass, NumberEntity, NumberMode
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
 from homeassistant.core import callback
+from homeassistant.helpers.entity import EntityCategory
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import async_track_time_interval
@@ -141,5 +144,31 @@ class DeviceOverrideTime(DeviceOverrideEntity, NumberEntity):
     async def async_set_native_value(self, value):
         try:
             await self.entry.runtime_data.service.set_device_override_minutes(self.owner, value)
+        except (AdmissionPending, GatewayConflict, ValueError) as error:
+            raise HomeAssistantError(str(error)) from error
+
+
+class DeviceOverrideDuration(DeviceOverrideEntity, NumberEntity):
+    """How long an override of this device lasts; available while SHS is connected."""
+    kind = 'override_duration'
+    _attr_entity_category = EntityCategory.CONFIG
+    _attr_device_class = NumberDeviceClass.DURATION
+    _attr_native_unit_of_measurement = 'min'
+    _attr_mode = NumberMode.BOX
+    _attr_native_min_value = 1
+    _attr_native_max_value = 7 * 24 * 60
+    _attr_native_step = 1
+
+    @property
+    def available(self):
+        return self.entry.runtime_data.online
+
+    @property
+    def native_value(self):
+        return self.entry.runtime_data.service.device_override_duration(self.owner)
+
+    async def async_set_native_value(self, value):
+        try:
+            await self.entry.runtime_data.service.set_device_override_duration(self.owner, value)
         except (AdmissionPending, GatewayConflict, ValueError) as error:
             raise HomeAssistantError(str(error)) from error

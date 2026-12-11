@@ -118,6 +118,16 @@ class GatewayService:
             await self.change_heating(dict(owner=override['room'], field='resume', value=None))
         self.heating_changed()
 
+    def device_override_duration(self, owner):
+        """Minutes an override of this device lasts, and each - or + steps by."""
+        return self.heating.duration([owner]) if self.heating is not None else DEFAULT_MINUTES
+
+    async def set_device_override_duration(self, owner, minutes):
+        """The device's Override duration; the record survives restarts."""
+        if self.closed or self.heating is None:
+            raise AdmissionPending('SHS is starting')
+        await self.heating.set_duration([owner], minutes)
+
     async def set_device_override_minutes(self, owner, minutes):
         """Set how long a device's override has left; 0 ends it.
 
@@ -229,7 +239,7 @@ class GatewayService:
             # Room temperatures use the website Comfort editor domain, not the native actuator grid.
             min_c=5 if area else max(lower, default=None), max_c=30 if area else min(upper, default=None),
             step=.1 if area else steps[0] if len(steps) == 1 else .1,
-            minutes=book['zones'].get(room, {}).get('minutes', DEFAULT_MINUTES),
+            minutes=self.heating.duration(list(members)),
             controlling=controlling_room, relay_states=relay_states, equipment_targets=thermostats,
             equipment_states=equipment_states)
 
