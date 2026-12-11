@@ -2484,6 +2484,7 @@ async def open_gateway(hass, entry):
         operations=GatewayOperations(stream, service.session), capacity=source, heating=service.heating,
         configuration_pending=service.admission_pending, control_notices=source.control_notices)
     service.physical.ev_override = service.ev_override
+    service.physical.manual_override_changed = service.device_override_changed
     now = lambda:int(datetime.now(timezone.utc).timestamp()*1000)
     service.battery = BatteryGateway(stream,service.physical,source.options,source.report,now,
         authorize=service.authorize,session=service.session,context=service.context, coordinate=source.coordinate_battery,

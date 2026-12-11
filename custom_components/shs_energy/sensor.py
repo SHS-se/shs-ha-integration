@@ -4,6 +4,7 @@ from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from .equipment import equipment_device_info, update_device_info
+from .override_entities import DeviceOverrideEnds, setup_override_entities
 from .shs_core.const import DOMAIN, CONF_CUSTOMER_NAME, CONF_DEVICE_TOKEN_ID
 
 
@@ -57,6 +58,8 @@ async def async_setup_entry(hass,entry,async_add_entities):
         if additions:async_add_entities(additions)
     update_catalogue()
     entry.async_on_unload(coordinator.async_add_listener(update_catalogue))
+    await setup_override_entities(hass, entry, async_add_entities, DeviceOverrideEnds)
+
 
 
 class ProjectedSensor(CoordinatorEntity,SensorEntity):

@@ -4,6 +4,7 @@ from datetime import datetime
 import json
 from pathlib import Path
 import unittest
+from test_control_continuity import later
 import test_device_commands as fixtures
 from shs_core.hot_water import heating_permission
 from shs_core.optimisation import validate_plan_contract
@@ -92,13 +93,18 @@ class HotWaterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status['reverted_external_change'], {'switch.heater': 'on'})
         self.assertFalse(status['decision']['finishing_heating'])
 
-    async def test_permission_switched_off_outside_shs_is_switched_back_on(self):
+    async def test_permission_switched_off_outside_shs_starts_the_override(self):
+        # 11 December 2026: a change made outside SHS is held as set for the override time.
         self.slot['device_commands']['heater']['permitted'] = True
         await self.controller.async_start()
         self.states['switch.heater'].state = 'off'
         self.calls.clear()
         await self.controller.async_tick()
-        self.assertEqual(self.calls, [('switch.heater', 'on')])
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.controller.status['device:heater']['state'], 'manual')
+        later(self, 61)
+        await self.controller.async_tick()
+        self.assertEqual(self.calls, [('switch.heater', 'on')], 'the allowance resumes after the override')
 
     async def test_new_allow_resumes_permission(self):
         self.states['sensor.water_power'].state = '0'

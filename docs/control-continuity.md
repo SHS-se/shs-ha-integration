@@ -75,19 +75,56 @@ to the captured one unless it has been changed since.
 Re-admission after a change to what the group executes starts in Verification.
 It follows the same no-write rule as choosing Verification on the select.
 
-## Changes made outside SHS are switched back
+## Changes made outside SHS start a device override
 
-User requirement, 18 October 2026: SHS owns a device in Controlling and is
-event driven. A genuine external change (the actuator is available but not in
-the state SHS last commanded, for example another automation switching the
-water boiler) is switched back to the planned state in the evaluation that the
-actuator's own state change starts. It is neither a release nor a hold: SHS does
-not hand the device back, keeps the baseline it captured first, and reports the
-reverted entities as `reverted_external_change` on the device status with a
-warning in the log. For hot water, only heating SHS permitted may finish after
-an inhibition starts; heating switched on outside SHS is switched off again.
+User requirement, 11 December 2026. This replaces the 18 October 2026 rule
+that switched such changes back, and the 20 November one-minute car pause
+below.
+
+A genuine outside change to a Controlling device starts a **device override**
+for that device alone. A genuine outside change is one where the actuator is
+available but not in the setting SHS last sent. It counts whoever made it: a
+person in Home Assistant, the unit's own remote or buttons, another automation,
+a scene or Node-RED. The rule is the same for every device SHS executes:
+
+- **Hold as set.** For the override time SHS writes nothing to the device and
+  leaves it exactly as it was changed. That includes the mode, the setpoint and
+  modes SHS never uses, such as Cool or Fan only on an aircon. The status is
+  `manual` with the time control resumes.
+- **The override time** is the room's *Override time* for a heater in a room,
+  60 minutes by default, and 60 minutes for every other device. A further
+  outside change during the override starts the time again.
+- **Ending.** When the time runs out, or the device's **End override** button
+  is pressed, SHS accepts the device as it was left. It resumes the plan from
+  there with its normal admitted commands. A room heat pump left in a mode
+  other than Heat or Off is switched Off first. Pressing End override on a
+  heater also ends a room setpoint override covering that heater.
+- **Visible only while active.** Each executed device has an "override ends"
+  timestamp and an End override button. Both are unavailable unless the
+  device is overridden.
+- **Not a release.** Ownership and the captured baseline stay journalled. The
+  override survives restarts. The execution-mode select, exclusion and a
+  configured manual-override entity release as before.
+- **SHS's own writes are not outside changes.** A setting SHS sent less than 90
+  seconds ago may still be landing. A mismatch in that window is still switched
+  back, never treated as an override. An unavailable actuator is unknown, never
+  a change. A room heat pump's own temperature setting is the owner's
+  (5 December 2026) and is compared only by mode.
+
+The room-level *Return to plan* button is removed. End override on each device
+replaces it.
+
+The battery runs through its own runtime and does not take part yet.
+
+Node-RED's own heating overrides apply only while SHS has the device in
+Verification. They are gated by each device's execution-mode select, as
+Node-RED's heater controls are.
 
 ### Car charging stopped outside SHS
+
+Superseded on 11 December 2026 by the device override above: a stop made
+outside SHS starts the car's override (60 minutes) instead of a one-minute
+pause. The detection below of what counts as an outside stop is unchanged.
 
 User requirement, 20 November 2026: a car cannot be unplugged while it is
 charging. When the car's charge switch reported charging after SHS switched it
@@ -104,8 +141,9 @@ seconds after it. An off within those 30 seconds is still SHS's own command
 landing. On 20 November 2026 an outside stop 60 seconds after SHS started the
 car was switched back on 0.6 seconds later, because only a fresh report counted.
 
-To operate a device by hand, use what releases it: the select or a configured
-manual-override entity. This supersedes the earlier `overridden` latch, which
+To operate a device by hand, change it: a change outside SHS starts its device
+override (above). To hand it back for good, use what releases it: the select or
+a configured manual-override entity. This supersedes the earlier `overridden` latch, which
 left the manual setting alone and handed the rest of the device back; a latch
 journalled by an older version is discarded on load and control resumes.
 
@@ -238,6 +276,7 @@ record so that it is not reimplemented differently again.
 | 3 October 2026 | A one-second preparation timeout closed the app's gateway session at most quarter-hour boundaries, and the handback above flipped the battery to Maximum Self Consumption and back each time. The user restated the rule: only a control-mode change releases a device, the battery included, and Controlling → Verification hands it back. Both halves were restored for every device (`e97b71a`, `3649055`, `a2be5e3`, `909f5d0` and the commit adding this section). |
 | 18 October 2026 | Another automation (Node-RED) kept switching the water boiler on outside its allowance. SHS latched the boiler as `overridden` 3 seconds after its first planned stop and stopped commanding it for the rest of the day. The user required SHS to own Controlling devices and switch external changes back; the latch was removed. Releases are unchanged. |
 | 11 November 2026 | The user changed the rule for every device. Switching to Verification stops control immediately, cancels any command SHS can still cancel, and leaves external settings as they are. |
+| 11 December 2026 | Changing an aircon's mode by hand was switched back 1.5 seconds later during vacation mode, while Node-RED's own override timer counted down without effect. The user required every change made outside SHS, by anyone, to start a timed device override instead of being switched back. It holds the device as set, can be ended per device, and replaces the room's Return to plan. Releases are unchanged. |
 
 What to take from it:
 

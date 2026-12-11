@@ -77,7 +77,7 @@ HOME_ASSISTANT_MODULES = (
     "configuration", "refresh",
     "recorder_source",
     "diagnostics",
-    "sensor", "number", "button", "heating_entities", "ev_override_entities", "equipment",
+    "sensor", "number", "button", "heating_entities", "ev_override_entities", "override_entities", "equipment",
     "switch", "datetime", "binary_sensor", "vacation_entities",
     "controller_events", "battery_sigen",
 )

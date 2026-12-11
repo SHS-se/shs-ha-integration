@@ -8,6 +8,7 @@ from unittest import IsolatedAsyncioTestCase
 from unittest.mock import Mock
 
 import test_heating_overrides as fixtures
+from test_control_continuity import later
 from test_controller import State
 from shs_core.device_operations import heat_pump_by_mode
 from shs_core.device_port import device_intent
@@ -205,22 +206,55 @@ class HeatPumpModeTests(IsolatedAsyncioTestCase):
         self.assertEqual((native.state, native.attributes['temperature']), ('heat', OWN_SETTING))
         self.assertNotIn('heating_suspended', self.physical.ownership.records[OWNER])
 
-    async def test_a_mode_changed_outside_shs_is_switched_back_and_reported(self):
-        native = self.configure(mode='heat', heating=True)
+    async def test_a_mode_changed_outside_shs_starts_the_device_override(self):
+        # 11 December 2026: switching the aircon by hand during the schedule
+        # was switched back 1.5 seconds later. It is now held as set.
+        native = self.configure(mode='heat', heating=False)
         self.assertIsNone((await self.apply())['error'])
-        native.state = 'off'  # Another automation.
-        corrected = await self.apply()
-        self.assertIsNone(corrected['error'], corrected)
-        self.assertEqual(corrected['result']['reverted_external_change'], {'climate.heater': 'off'})
-        self.assertEqual(native.state, 'heat')
+        self.assertEqual(native.state, 'off')
+        later(self, 2)  # Past the moments in which SHS's own write may still be landing.
+        native.state = 'heat'  # Switched on with its remote.
+        held = await self.apply()
+        self.assertIsNone(held['error'], held)
+        self.assertEqual(held['result']['state'], 'manual')
+        self.assertEqual(held['result']['manual_override']['changed'], {'climate.heater': 'heat'})
+        self.assertEqual([row['name'] for row in held['deadlines']], ['manual_override'])
+        self.assertEqual(native.state, 'heat', 'held as set')
+        first = held['result']['manual_override']['expires_at']
 
-        self.heat(False)
+        later(self, 10)
+        native.state = 'cool'  # A further change starts the time again.
+        held = await self.apply()
+        self.assertEqual(held['result']['manual_override']['changed'], {'climate.heater': 'cool'})
+        self.assertGreater(held['result']['manual_override']['expires_at'], first)
+        self.assertEqual(native.state, 'cool')
+        calls = list(self.calls)
+
+        later(self, 69)
+        self.assertEqual((await self.apply())['result']['state'], 'manual')
+        self.assertEqual(self.calls, calls)
+        # When the time runs out, a unit left in another mode is switched Off and the plan resumes.
+        later(self, 71)
+        resumed = await self.apply()
+        self.assertIsNone(resumed['error'], resumed)
+        self.assertEqual(native.state, 'off')
+        self.assertNotIn('manual_override', self.physical.ownership.records[OWNER])
+        self.heat(True)
         self.assertIsNone((await self.apply())['error'])
-        native.state = 'heat'
-        corrected = await self.apply()
-        self.assertEqual(corrected['result']['reverted_external_change'], {'climate.heater': 'heat'})
-        self.assertEqual((native.state, native.attributes['temperature']), ('off', OWN_SETTING))
+        self.assertEqual((native.state, native.attributes['temperature']), ('heat', OWN_SETTING))
         self.assertNotIn('set_temperature', self.calls)
+
+    async def test_switching_a_heating_unit_off_by_hand_is_held_off(self):
+        native = self.configure(mode='off', heating=True)
+        self.assertIsNone((await self.apply())['error'])
+        self.assertEqual(native.state, 'heat')
+        later(self, 2)
+        native.state = 'off'
+        held = await self.apply()
+        self.assertEqual(held['result']['state'], 'manual')
+        self.assertEqual(native.state, 'off', 'not switched back on')
+        record = self.physical.ownership.records[OWNER]
+        self.assertEqual(record['original_hvac_modes'], {'climate.heater': 'off'}, 'not a release')
 
     async def test_another_mode_is_left_to_its_owner(self):
         native = self.configure(mode='heat', heating=False)

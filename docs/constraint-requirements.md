@@ -260,8 +260,11 @@ unchanged: they stay in Heat and receive the ambient-following setpoint.
 - A unit in any other mode (cooling, drying, fan, automatic) is left to its
   owner and reported; nothing is written. A unit that does not offer both Heat
   and Off holds its settings and is reported.
-- A mode changed outside SHS while Controlling is switched back and reported,
-  as for every Controlling device.
+- A mode changed outside SHS while Controlling, to Heat, Off or any other mode,
+  starts the unit's device override, as for every Controlling device (user
+  requirement, 11 December 2026; see
+  [control continuity](control-continuity.md)). When the override ends, a unit
+  still in another mode is switched Off and the plan resumes from there.
 - Explicit handover returns the captured mode. It returns a temperature setting
   only if an earlier version of SHS wrote one; see
   [control continuity](control-continuity.md).

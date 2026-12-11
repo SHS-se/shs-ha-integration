@@ -223,7 +223,7 @@ class OverrideTests(Continuity):
         self.assertIsNone(self.override.active)
         self.assertEqual(float(self.states['number.car_limit'].state), 80)
 
-    async def test_a_stop_made_outside_shs_ends_the_override_and_pauses_the_plan(self):
+    async def test_a_stop_made_outside_shs_ends_the_charge_override_and_starts_the_device_override(self):
         self.slot['ev_target_current_a'] = 10
         await self.controller.async_start()
         await self.set('target', 90)
@@ -235,10 +235,10 @@ class OverrideTests(Continuity):
         await self.controller.async_tick()
         self.assertIsNone(self.override.active)
         self.assertEqual(self.calls, [('number.car_limit', 80)], 'charging is not switched back on')
-        self.assertEqual(self.status()['decision']['reason'], 'charging stopped outside SHS')
-        later(self, 1.1)
+        self.assertEqual(self.status()['decision']['reason'], 'changed outside SHS')
+        later(self, 61)
         await self.controller.async_tick()
-        self.assertIn(('switch.charge', 'on'), self.calls, 'the plan resumes after the minute')
+        self.assertIn(('switch.charge', 'on'), self.calls, 'the plan resumes after the device override')
 
     async def test_an_override_set_during_a_pause_charges_at_once(self):
         self.slot['ev_target_current_a'] = 10

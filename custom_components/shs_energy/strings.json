@@ -161,11 +161,14 @@
       }
     },
     "button": {
-      "heating_resume": {
-        "name": "Return to plan"
-      },
       "ev_override_end": {
         "name": "End charge override"
+      },
+      "end_override": {
+        "name": "End override"
+      },
+      "heater_end_override": {
+        "name": "End {device} override"
       }
     },
     "sensor": {
@@ -213,6 +216,12 @@
       },
       "reactive_surplus": {
         "name": "Reactive surplus"
+      },
+      "override_ends": {
+        "name": "Override ends"
+      },
+      "heater_override_ends": {
+        "name": "{device} override ends"
       }
     },
     "select": {

@@ -25,7 +25,7 @@ from .device_commands import actuator_targets, execution_setup_errors, slot_comm
 from .hot_water import is_hot_water, heating_permission, hot_water_setup_errors, HotWaterConfigurationError
 from .device_controls import device_planning_path, pool_control_errors, pool_control_mapping, planning_path
 from .device_controls import pool_requested_w, pool_permission
-from .heating_overrides import heating_binding, relay_heat, room_temperature
+from .heating_overrides import DEFAULT_MINUTES, heating_binding, heating_room, relay_heat, room_temperature
 from .ev_charge_override import (URGENT_SLACK_H, capacity_kwh, charge_need_kwh, efficiency,
                                  override_current, override_slack_h)
 
@@ -35,8 +35,6 @@ CONFIRM_SECONDS = 15
 # A battery-powered Zigbee thermostat can take this long to act on a lower
 # setting. Until then a pause is not lowered a further step.
 PAUSE_RESPONSE_SECONDS = 60
-# A car cannot be unplugged while charging (user requirement, 20 November 2026).
-OUTSIDE_STOP_PAUSE_SECONDS = 60
 # Tessie showed a new current 116 s after the write (20 November 2026). Within a
 # minute the same setting is not sent again; the car may also have dropped a
 # setting sent before it started, which this corrects after a minute.
@@ -53,6 +51,9 @@ CAR_STOP_SECONDS = 60
 CAR_STOP_SHORT = 0.01
 # Restarts and reconnects hide an entity for about a minute; longer needs attention.
 OBSERVATION_GRACE_SECONDS = 5 * 60
+# A setting SHS sent this recently may still be landing (a polled aircon, a
+# sleeping Zigbee thermostat). A mismatch within it never starts an override.
+MANUAL_OVERRIDE_SETTLE_SECONDS = 90
 
 
 def heat_pump_by_mode(model, mapping):
@@ -437,6 +438,140 @@ class DeviceOperations:
         await self.ownership.save()
 
 
+    def manual_override_changed(self):
+        """The host refreshes override controls; the base class has none."""
+
+    def manual_override_minutes(self, device, options):
+        """A heater's room Override time, otherwise the default."""
+        heating = getattr(self, 'heating', None)
+        if heating is not None and device.startswith('device:'):
+            row = heating.value.get('zones', {}).get(heating_room(options, device), {})
+            return int(row.get('minutes', DEFAULT_MINUTES))
+        return DEFAULT_MINUTES
+
+    def manual_override_reading(self, entity):
+        """What an outside change is judged by: the mode and setpoint of a climate entity."""
+        state = self.observed_state(entity)
+        if state is None or state.state in ('unknown', 'unavailable'):
+            return None
+        if entity.startswith('climate.'):
+            return [state.state, state.attributes.get('temperature')]
+        return state.state
+
+    def changed_outside(self, device, targets, *, by_mode=False):
+        """Actuators found in a setting SHS did not send (docs/control-continuity.md)."""
+        record = self.ownership.records.get(device)
+        if self.verifying or not record:
+            return {}
+        now = datetime.now(timezone.utc)
+        sent = getattr(self, 'command_times', {})
+        changed = {}
+        for entity in targets:
+            state = self.observed_state(entity)
+            if state is None or state.state in ('unknown', 'unavailable'):
+                continue  # Unknown, never an outside change.
+            if entity in sent and now - sent[entity] < timedelta(seconds=MANUAL_OVERRIDE_SETTLE_SECONDS):
+                continue  # SHS's own write may still be landing.
+            mode = record.get('mode_commands', {}).get(entity)
+            value = record.get('last_commands', {}).get(entity)
+            if by_mode:
+                # The unit's own temperature setting is its owner's (5 December 2026).
+                if mode is not None and state.state != mode:
+                    changed[entity] = state.state
+            elif value is not None and not self.matches(entity, value):
+                changed[entity] = state.state
+            elif (value is not None and entity.startswith('climate.') and state.state != 'heat'
+                    and record.get('heating_suspended') != entity):
+                # SHS sends a setpoint only in Heat and never switches such a thermostat Off.
+                changed[entity] = state.state
+        return changed
+
+    def start_manual_override(self, record, device, options, readings, changed, now):
+        minutes = self.manual_override_minutes(device, options)
+        row = {'started_at': now.isoformat(), 'expires_at': (now + timedelta(minutes=minutes)).isoformat(),
+               'readings': readings, 'changed': changed}
+        record['manual_override'] = row
+        _LOGGER.warning("%s: changed outside SHS (%s); override until %s", device,
+                        ", ".join(f"{entity} ({state})" for entity, state in changed.items()), row['expires_at'])
+        return row
+
+    async def end_manual_override(self, device):
+        """Accept the device as it was left; the plan resumes from there.
+
+        A room heat pump left in a mode SHS does not use is switched Off, so
+        the admitted Heat activation can follow the plan again.
+        """
+        record = self.ownership.records.get(device)
+        row = (record or {}).pop('manual_override', None)
+        if row is None:
+            return False
+        for entity in row.get('readings', {}):
+            state = self.observed_state(entity)
+            if state is None or state.state in ('unknown', 'unavailable'):
+                continue
+            modes = record.get('mode_commands', {})
+            if entity in modes:
+                if state.state not in ('heat', 'off'):
+                    await self.command(entity, 'off')
+                modes[entity] = 'off' if state.state not in ('heat', 'off') else state.state
+            elif entity in record.get('last_commands', {}):
+                value = state.attributes.get('temperature') if entity.startswith('climate.') else state.state
+                if value is not None and (not entity.startswith('climate.') or state.state == 'heat'):
+                    record['last_commands'][entity] = value
+                else:
+                    # A thermostat left Off has no setpoint from SHS to compare; the
+                    # plan's Heat activation or its "already Off" hold takes it from here.
+                    record['last_commands'].pop(entity)
+        await self.save()
+        self.device_deadline('manual_override', None)
+        self.manual_override_changed()
+        return True
+
+    async def manual_override_hold(self, device, options, targets, *, by_mode=False, detect=True):
+        """Hold a device changed outside SHS as it was set, for its override time.
+
+        User requirement, 11 December 2026 (docs/control-continuity.md): a
+        change made outside SHS, by anyone, starts a timed device override
+        instead of being switched back. It is not a release. A further change
+        starts the time again. Returns the held status, or None when SHS
+        controls the device.
+        """
+        if self.verifying:
+            return None
+        record = self.ownership.records.get(device)
+        if record is None:
+            return None
+        now = datetime.now(timezone.utc)
+        row = record.get('manual_override')
+        if row is not None and now >= datetime.fromisoformat(row['expires_at']):
+            await self.end_manual_override(device)
+            # The device was just accepted as it was left; nothing in it is new.
+            row, detect = None, False
+        if row is not None:
+            readings = {entity: self.manual_override_reading(entity) for entity in targets}
+            changed = {entity: (reading[0] if isinstance(reading, list) else reading)
+                       for entity, reading in readings.items()
+                       if reading is not None and reading != row['readings'].get(entity)}
+            if changed:
+                # Readings that are unavailable now keep what was last seen.
+                row = self.start_manual_override(record, device, options,
+                    {**row['readings'], **{e: r for e, r in readings.items() if r is not None}}, changed, now)
+                await self.save()
+                self.manual_override_changed()
+        elif detect and (changed := self.changed_outside(device, targets, by_mode=by_mode)):
+            readings = {entity: self.manual_override_reading(entity) for entity in targets}
+            row = self.start_manual_override(record, device, options,
+                {e: r for e, r in readings.items() if r is not None}, changed, now)
+            await self.save()
+            self.manual_override_changed()
+        if row is None:
+            return None
+        expires = datetime.fromisoformat(row['expires_at'])
+        self.device_deadline('manual_override', expires)
+        return {'state': 'manual',
+                'reason': 'Changed outside SHS. SHS leaves it as set until the override time ends.',
+                'manual_override': {key: row[key] for key in ('started_at', 'expires_at', 'changed')}}
+
     async def capture(self, device, options, entities):
         if device in self.ownership.records:
             return self.ownership.records[device]
@@ -601,8 +736,18 @@ class DeviceOperations:
                                          started_at=forced["started_at"])
             target_soc = forced["target_soc"]
             slot = {**slot, "spare_house_w": None}
+        held = await self.manual_override_hold("ev", options, [switch], detect=False)
+        if (held is not None and forced is not None and datetime.fromisoformat(forced["started_at"])
+                > datetime.fromisoformat(held["manual_override"]["started_at"])):
+            # Setting a charge override is an explicit request to charge now.
+            await self.end_manual_override("ev")
+            held = None
+        if held is None and (changed := self.ev_started_outside(switch)):
+            held = await self.ev_manual_override(options, switch, changed)
+        if held is not None:
+            return self.ev_held(held, switch)
         if current == 0 or disconnected or soc >= target_soc:
-            await self.clear_outside_stop("ev")
+            self.forget_charging_seen("ev")
             reason = ("plan requests charging off" if current == 0 else
                       "vehicle disconnected" if connected in ("off", "false", "disconnected") else
                       "charge target reached")
@@ -612,9 +757,6 @@ class DeviceOperations:
                         if connected in ("off", "false", "disconnected") and soc < target_soc else None),
                     "reason": "off slot, disconnected, or charge target reached",
                     "decision": {"kind": "ev", "charging": False, "current_a": 0, "reason": reason}}
-        if forced is not None and (stopped := self.outside_stop_started("ev")) and forced["started_at"] > stopped:
-            # Setting an override is an explicit request to charge now.
-            await self.clear_outside_stop("ev")
         if (forced is not None and soc >= forced["target_soc"] - CAR_STOP_SHORT
                 and self.actuator_state(switch).state == "off"
                 and self.ownership.records["ev"].get("last_commands", {}).get(switch) == "on"):
@@ -622,7 +764,7 @@ class DeviceOperations:
             # short of it: the target is reached, not stopped outside SHS.
             await self.end_ev_charge_override(options)
             await self.command(switch, "off")
-            await self.clear_outside_stop("ev")
+            self.forget_charging_seen("ev")
             return {"state": "stopped", "requested_current_a": 0,
                     "reason": "The charge override reached its target; the car follows the plan again.",
                     "decision": {"kind": "ev", "charging": False, "current_a": 0,
@@ -635,16 +777,10 @@ class DeviceOperations:
                     "reason": "The car stopped charging outside SHS, so the charge override has ended.",
                     "decision": {"kind": "ev", "charging": False, "current_a": 0,
                                  "reason": "charging stopped outside SHS"}}
-        resumes = await self.outside_stop_pause("ev", switch)
-        if resumes is not None:
+        if changed := await self.ev_stopped_outside(switch):
             if forced is not None:
                 await self.end_ev_charge_override(options)
-            return {"state": "stopped", "requested_current_a": current,
-                    "reason": ("Charging was stopped outside SHS. Planned charging resumes "
-                               "after a minute unless the car is unplugged."),
-                    "resumes_at": resumes.isoformat(),
-                    "decision": {"kind": "ev", "charging": False, "current_a": 0,
-                                 "reason": "charging stopped outside SHS"}}
+            return self.ev_held(await self.ev_manual_override(options, switch, changed), switch)
         native = self.actuator_state(entity).attributes
         available = current
         if current > finite(native["max"]):
@@ -696,59 +832,63 @@ class DeviceOperations:
                 "reason": "current and charge switch accepted; delivered power not inferred",
                 "decision": {"kind": "ev", "charging": True, "current_a": current}}
 
-    async def outside_stop_pause(self, device, switch):
-        """Pause planned charging for a minute after a stop made outside SHS.
+    async def ev_stopped_outside(self, switch):
+        """A stop made outside SHS: {switch: 'off'}, otherwise {}.
 
-        A car cannot be unplugged while it is charging (user requirement,
-        20 November 2026), so switching such a stop straight back would trap
-        the cable. The pause is journalled; it is not a release. A switch that
-        has not reported charging since SHS switched it on is SHS's own command
-        still landing, never an outside stop.
+        A switch that has not reported charging since SHS switched it on is
+        SHS's own command still landing, never an outside stop (20 November
+        2026). Since 11 December 2026 an outside stop starts the car's device
+        override instead of a one-minute pause.
         """
         if self.verifying:
-            return None
-        record = self.ownership.records[device]
+            return {}
+        record = self.ownership.records["ev"]
         reading = self.actuator_state(switch)
-        state = reading.state
         commanded = record.get("last_commands", {}).get(switch)
-        now = datetime.now(timezone.utc)
-        until = record.get("outside_stop_until")
-        before = (until, record.get("charging_seen"))
-        if state == "on":
-            record.pop("outside_stop_until", None)
-            until = None
+        before = record.get("charging_seen")
+        changed = {}
+        # A one-minute pause journalled before 11 December 2026 has expired by now.
+        legacy = record.pop("outside_stop_until", None) is not None
+        if reading.state == "on":
             if commanded == "on" and self.reported_since_return(switch, reading):
                 # Tessie's echo of SHS's own switch-on is not the car charging.
                 record["charging_seen"] = True
-        elif until is not None and now < datetime.fromisoformat(until):
-            pass
-        elif until is not None:
-            record.pop("outside_stop_until")
-            until = None
-        elif commanded == "on" and (record.get("charging_seen") or self.switched_off_after_landing(switch, reading)):
-            until = (now + timedelta(seconds=OUTSIDE_STOP_PAUSE_SECONDS)).isoformat()
-            record["outside_stop_until"] = until
-            # The switch is already off; SHS starts it again only after the pause.
-            record["last_commands"][switch] = "off"
+        elif commanded == "on" and (before or self.switched_off_after_landing(switch, reading)):
+            changed = {switch: "off"}
             record.pop("charging_seen", None)
-            _LOGGER.warning("%s was switched off outside SHS; planned charging pauses until %s", switch, until)
         else:
             record.pop("charging_seen", None)
-        if (until, record.get("charging_seen")) != before:
+        if legacy or record.get("charging_seen") != before:
             await self.save()
-        if until is None:
-            self.device_deadline("outside_stop", None)
-            return None
-        resumes = datetime.fromisoformat(until)
-        self.device_deadline("outside_stop", resumes)
-        return resumes
+        return changed
 
-    def outside_stop_started(self, device):
-        record = self.ownership.records.get(device) or {}
-        until = record.get("outside_stop_until")
-        if until is None:
-            return ""
-        return (datetime.fromisoformat(until) - timedelta(seconds=OUTSIDE_STOP_PAUSE_SECONDS)).isoformat()
+    def ev_started_outside(self, switch):
+        """Charging switched on outside SHS after SHS's switch-off landed."""
+        record = self.ownership.records.get("ev") or {}
+        if self.verifying or record.get("last_commands", {}).get(switch) != "off":
+            return {}
+        reading = self.actuator_state(switch)
+        if reading.state != "on" or not self.reported_since_return(switch, reading):
+            return {}  # Still SHS's own switch-off landing, or not on.
+        sent = getattr(self, "command_times", {}).get(switch)
+        if sent is not None and datetime.now(timezone.utc) - sent < timedelta(seconds=MANUAL_OVERRIDE_SETTLE_SECONDS):
+            return {}
+        return {switch: "on"}
+
+    async def ev_manual_override(self, options, switch, changed):
+        record = self.ownership.records["ev"]
+        readings = {switch: self.manual_override_reading(switch)}
+        self.start_manual_override(record, "ev", options, {e: r for e, r in readings.items() if r is not None},
+                                   changed, datetime.now(timezone.utc))
+        await self.save()
+        self.manual_override_changed()
+        return await self.manual_override_hold("ev", options, [switch], detect=False)
+
+    def ev_held(self, held, switch):
+        charging = self.actuator_state(switch).state == "on"
+        return {**held, "requested_current_a": 0,
+                "decision": {"kind": "ev", "charging": charging, "current_a": 0,
+                             "reason": "changed outside SHS"}}
 
     async def ev_charge_override(self, options, soc, disconnected, low, high):
         """The manual override's current, or None once it has ended or is absent.
@@ -836,15 +976,10 @@ class DeviceOperations:
         return bool(record.get("override_drawn") and watts < CAR_IDLE_W and changed is not None
                     and datetime.now(timezone.utc) - changed >= timedelta(seconds=CAR_STOP_SECONDS))
 
-    async def clear_outside_stop(self, device):
+    def forget_charging_seen(self, device):
         record = self.ownership.records.get(device)
-        if self.verifying or record is None:
-            return
-        if "outside_stop_until" in record or "charging_seen" in record:
-            record.pop("outside_stop_until", None)
+        if not self.verifying and record is not None:
             record.pop("charging_seen", None)
-            await self.save()
-        self.device_deadline("outside_stop", None)
 
     def pool_temperature(self, entity, *, read_state=None):
         """Use the filtered temperature and validate availability of its raw source."""
@@ -927,6 +1062,10 @@ class DeviceOperations:
                 raise ValueError("another enabled device shares the pool actuator")
         self.check_targets("pool", [entity])
         await self.capture("pool", options, [entity])
+        held = await self.manual_override_hold("pool", options, [entity])
+        if held is not None:
+            # The relay stays as it was set; report what it is, not what was planned.
+            return {**request, **held, "requested_switch_state": self.actuator_state(entity).state}
         await self.command(entity, request["requested_switch_state"])
         return {"state": "scheduled", **request}
 
@@ -1096,6 +1235,9 @@ class DeviceOperations:
             raise ValueError("; ".join(errors))
         model = next(m for m in models if m["key"] == key)
         by_mode = heat_pump_by_mode(model, mapping)
+        held = await self.manual_override_hold(device, options, actuator_targets(mapping), by_mode=by_mode)
+        if held is not None:
+            return held
         area = mapping.get('room_area_id')
         room_interval = (model.get('category') == 'heating' and command['type'] in ('heating_schedule', 'switch_schedule'))
         room_override = target_c is not None and model.get('category') == 'heating' and area

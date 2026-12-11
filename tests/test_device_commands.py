@@ -107,18 +107,21 @@ class DeviceExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.states['switch.heater'].state, 'on')
         self.assertEqual(self.controller.status['device:heater']['state'], 'disabled')
 
-    async def test_external_change_is_switched_back_and_ownership_survives_restart(self):
+    async def test_external_change_starts_the_override_and_ownership_survives_restart(self):
         await self.controller.async_start()
+        # Moments after SHS's own write, a mismatch may be that write still landing.
         self.states['switch.heater'].state = 'on'
         await self.controller.async_tick()
         self.assertEqual(self.controller.status['device:heater']['state'], 'commanded')
         self.assertEqual(self.states['switch.heater'].state, 'off')
         self.assertEqual(self.controller.ownership.records['device:heater']['originals'], {'switch.heater': 'on'})
+        # 11 December 2026: a change made outside SHS starts the device override.
         self.states['switch.heater'].state = 'on'
         other = ScheduledController(controller_inputs(self.hass), self.coordinator, self.store, lambda: deepcopy(self.options), native_executor=native_executor(self.hass))
         await other.async_start()
-        self.assertEqual(other.status['device:heater']['state'], 'commanded')
-        self.assertEqual(self.states['switch.heater'].state, 'off')
+        self.assertEqual(other.status['device:heater']['state'], 'manual')
+        self.assertEqual(self.states['switch.heater'].state, 'on', 'held as it was set')
+        self.assertEqual(other.ownership.records['device:heater']['originals'], {'switch.heater': 'on'})
 
     async def test_a_journalled_external_change_latch_is_discarded_and_control_resumes(self):
         # Before 18 October 2026 an external change latched the device and handed it back.

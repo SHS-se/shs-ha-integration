@@ -432,7 +432,7 @@ class ShsControllerSensor(ShsBaseSensor):
     def native_value(self):
         if self.device == 'devices':
             states = {value['state'] for (key, value) in self.coordinator.controller.status.items() if key.startswith('device:')}
-            return next((state for state in ('fault', 'overridden', 'unsupported', 'commanded', 'idle') if state in states), 'disabled')
+            return next((state for state in ('fault', 'overridden', 'manual', 'unsupported', 'commanded', 'idle') if state in states), 'disabled')
         if self.device == 'battery':
             return self.coordinator.battery_runtime.snapshot()['state']
         return self.coordinator.controller.status[self.device]['state']

@@ -12,7 +12,9 @@ from .gateway_journal import AdmissionPending, ConfigurationPending, GatewayConf
 from .native_configuration import native_options
 from .gateway_stream import GatewayConnection
 from .command_transport import settled, settle_task
-from .heating_overrides import DEFAULT_MINUTES, active_room_heating, heating_binding, heating_room
+from datetime import datetime, timezone
+
+from .heating_overrides import DEFAULT_MINUTES, active_heating, active_room_heating, heating_binding, heating_room
 from .native_commands import finite
 from .operating_modes import device_mode
 
@@ -71,6 +73,49 @@ class GatewayService:
         projection = getattr(self.source, 'projection', None)
         if projection:
             projection.async_update_listeners()
+
+    def device_override_changed(self):
+        """Refresh the per-device override controls (docs/control-continuity.md)."""
+        projection = getattr(self.source, 'projection', None)
+        if projection:
+            projection.async_update_listeners()
+
+    def device_override(self, owner):
+        """The device's active override: when it ends, and what started it."""
+        now = datetime.now(timezone.utc)
+        record = ((self.physical.ownership.records.get(owner) or {}) if self.physical is not None else {})
+        row = record.get('manual_override')
+        if row is not None and now < datetime.fromisoformat(row['expires_at']):
+            return dict(expires_at=row['expires_at'], started_at=row['started_at'], changed=row.get('changed', {}))
+        if self.heating is not None and owner.startswith('device:'):
+            options = self.source.options()
+            room = active_heating(self.heating.value, options, owner, self.heating.now())
+            if room is not None:
+                return dict(expires_at=room['expires_at'], started_at=room.get('started_at'), changed={},
+                            room=heating_room(options, owner))
+        return None
+
+    async def end_device_override(self, owner):
+        """End a device's override now; the next evaluation resumes the plan.
+
+        The override is expired, not removed here, so the evaluation that ends
+        it is the one with authority to switch a heat pump left in another
+        mode Off. A room setpoint override covering the heater ends with it.
+        """
+        if not self.active or self.closed:
+            raise AdmissionPending('SHS is reconnecting')
+        override = self.device_override(owner)
+        if override is None:
+            raise ValueError('This device has no override to end')
+        physical = self.physical
+        async with physical.lock:
+            row = (physical.ownership.records.get(owner) or {}).get('manual_override')
+            if row is not None:
+                row['expires_at'] = datetime.now(timezone.utc).isoformat()
+                await physical.ownership.save()
+        if override.get('room') is not None:
+            await self.change_heating(dict(owner=override['room'], field='resume', value=None))
+        self.heating_changed()
 
     def heating_inventory(self):
         return {row['permission']['controller_id']: row for row in

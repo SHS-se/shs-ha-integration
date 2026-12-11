@@ -497,7 +497,8 @@ class DeviceGateway(DeviceOperations):
                     elif intent.operation == 'heat':
                         result = await self.execute_device(intent.device, self.active_options, None,
                                                            target_c=intent.parameters['target_c'])
-                        result.update(state='manual', reason='Following the heating override')
+                        if 'manual_override' not in result:  # A device changed by hand is held as set.
+                            result.update(state='manual', reason='Following the heating override')
                     else:
                         cap = self.heating_limit
                         result = await self.execute_device(intent.device, self.active_options, self.slot,

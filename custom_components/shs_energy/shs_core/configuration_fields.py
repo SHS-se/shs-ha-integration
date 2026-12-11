@@ -15,7 +15,7 @@ LABELS = {
     "not_configured": "Not set up", "unavailable": "Unavailable", "disabled": "Off",
     "expired": "Expired", "advisory_only": "Advice only", "incomplete": "Waiting for inputs",
     "infeasible": "No workable schedule", "warning": "Needs attention", "error": "Needs attention",
-    "fault": "Needs attention", "overridden": "Manual control", "unsupported": "Not supported",
+    "fault": "Needs attention", "overridden": "Manual control", "manual": "Override", "unsupported": "Not supported",
     "commanded": "Target confirmed", "idle": "Waiting", "active": "Operating",
     "synchronised": "Up to date", "base_load": "Excluded", "controllable": "Included",
     "heating": "Heating", "cooling": "Cooling", "hot_water": "Hot water",
