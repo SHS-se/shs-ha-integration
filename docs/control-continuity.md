@@ -94,14 +94,15 @@ a scene or Node-RED. The rule is the same for every device SHS executes:
 - **The override time** is the room's *Override time* for a heater in a room,
   60 minutes by default, and 60 minutes for every other device. A further
   outside change during the override starts the time again.
-- **Ending.** When the time runs out, or the device's **End override** button
-  is pressed, SHS accepts the device as it was left. It resumes the plan from
+- **Ending.** When the time runs out, or the device's **override time** is
+  set to 0, SHS accepts the device as it was left. It resumes the plan from
   there with its normal admitted commands. A room heat pump left in a mode
-  other than Heat or Off is switched Off first. Pressing End override on a
-  heater also ends a room setpoint override covering that heater.
+  other than Heat or Off is switched Off first. Setting a heater's override
+  time also sets, or ends, a room setpoint override covering that heater.
 - **Visible only while active.** Each executed device has an "override ends"
-  timestamp and an End override button. Both are unavailable unless the
-  device is overridden.
+  timestamp and an "override time" number of minutes left. Both are
+  unavailable unless the device is overridden. The user removed the separate
+  End override button the same day: stepping the time down to 0 is enough.
 - **Not a release.** Ownership and the captured baseline stay journalled. The
   override survives restarts. The execution-mode select, exclusion and a
   configured manual-override entity release as before.
@@ -111,7 +112,7 @@ a scene or Node-RED. The rule is the same for every device SHS executes:
   a change. A room heat pump's own temperature setting is the owner's
   (5 December 2026) and is compared only by mode.
 
-The room-level *Return to plan* button is removed. End override on each device
+The room-level *Return to plan* button is removed. Each device's override time
 replaces it.
 
 The battery runs through its own runtime and does not take part yet.
@@ -276,7 +277,7 @@ record so that it is not reimplemented differently again.
 | 3 October 2026 | A one-second preparation timeout closed the app's gateway session at most quarter-hour boundaries, and the handback above flipped the battery to Maximum Self Consumption and back each time. The user restated the rule: only a control-mode change releases a device, the battery included, and Controlling → Verification hands it back. Both halves were restored for every device (`e97b71a`, `3649055`, `a2be5e3`, `909f5d0` and the commit adding this section). |
 | 18 October 2026 | Another automation (Node-RED) kept switching the water boiler on outside its allowance. SHS latched the boiler as `overridden` 3 seconds after its first planned stop and stopped commanding it for the rest of the day. The user required SHS to own Controlling devices and switch external changes back; the latch was removed. Releases are unchanged. |
 | 11 November 2026 | The user changed the rule for every device. Switching to Verification stops control immediately, cancels any command SHS can still cancel, and leaves external settings as they are. |
-| 11 December 2026 | Changing an aircon's mode by hand was switched back 1.5 seconds later during vacation mode, while Node-RED's own override timer counted down without effect. The user required every change made outside SHS, by anyone, to start a timed device override instead of being switched back. It holds the device as set, can be ended per device, and replaces the room's Return to plan. Releases are unchanged. |
+| 11 December 2026 | Changing an aircon's mode by hand was switched back 1.5 seconds later during vacation mode, while Node-RED's own override timer counted down without effect. The user required every change made outside SHS, by anyone, to start a timed device override instead of being switched back. It holds the device as set, its time can be changed or ended per device, and it replaces the room's Return to plan. Releases are unchanged. |
 
 What to take from it:
 

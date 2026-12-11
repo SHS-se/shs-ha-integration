@@ -221,6 +221,17 @@ class EndOverrideTests(IsolatedAsyncioTestCase):
             await self.service.end_device_override('device:heater')
         self.assertEqual(self.service.updates['heating'], 0)
 
+    async def test_setting_the_time_moves_the_end_and_zero_ends_it(self):
+        await self.service.set_device_override_minutes('device:heater', 90)
+        ends = datetime.fromisoformat(self.record['manual_override']['expires_at'])
+        self.assertAlmostEqual((ends - datetime.now(timezone.utc)).total_seconds(), 90 * 60, delta=5)
+        self.assertEqual(self.service.updates['heating'], 1)
+        await self.service.set_device_override_minutes('device:heater', 0)
+        self.assertIsNone(self.service.device_override('device:heater'))
+        self.assertEqual(self.service.updates['heating'], 2)
+        with self.assertRaises(ValueError):
+            await self.service.set_device_override_minutes('device:heater', 30)
+
     def test_an_expired_override_is_not_shown(self):
         self.record['manual_override']['expires_at'] = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
         self.assertIsNone(self.service.device_override('device:heater'))
@@ -235,7 +246,7 @@ class OverrideEntityTests(IsolatedAsyncioTestCase):
         self.ends = (datetime.now(timezone.utc) + timedelta(minutes=40)).isoformat()
         self.overrides = {}
         self.service = SimpleNamespace(device_override=lambda owner: self.overrides.get(owner),
-                                       end_device_override=AsyncMock())
+                                       set_device_override_minutes=AsyncMock())
         devices = [
             {'key': 'aircon', 'name': 'Living room aircon', 'planned': True, 'category': 'heating',
              'room_area_id': 'living_room', 'room_name': 'Living Room',
@@ -250,8 +261,9 @@ class OverrideEntityTests(IsolatedAsyncioTestCase):
             'callback': lambda fn: fn, 'HomeAssistantError': RuntimeError,
             'AdmissionPending': RuntimeError, 'GatewayConflict': RuntimeError,
             'equipment_device_info': equipment.equipment_device_info, 'DOMAIN': 'shs_energy',
-            'ButtonEntity': object, 'SensorEntity': object,
+            'NumberEntity': object, 'SensorEntity': object, 'ceil': __import__('math').ceil,
             'SensorDeviceClass': SimpleNamespace(TIMESTAMP='timestamp'),
+            'NumberDeviceClass': SimpleNamespace(DURATION='duration'), 'NumberMode': SimpleNamespace(BOX='box'),
             'datetime': datetime, 'timedelta': timedelta})
 
     def test_only_executed_devices_other_than_the_battery_get_controls(self):
@@ -260,26 +272,28 @@ class OverrideEntityTests(IsolatedAsyncioTestCase):
     def test_a_heater_names_itself_on_its_rooms_page(self):
         row = self.module.overridable_devices(self.entry)['device:aircon']
         ends = self.module.DeviceOverrideEnds(self.entry, 'device:aircon', row)
-        end = self.module.EndDeviceOverride(self.entry, 'device:aircon', row)
-        self.assertEqual((ends._attr_translation_key, end._attr_translation_key),
-                         ('heater_override_ends', 'heater_end_override'))
+        time = self.module.DeviceOverrideTime(self.entry, 'device:aircon', row)
+        self.assertEqual((ends._attr_translation_key, time._attr_translation_key),
+                         ('heater_override_ends', 'heater_override_time'))
         self.assertEqual(ends._attr_translation_placeholders, {'device': 'Living room aircon'})
         self.assertEqual(ends._attr_device_info['name'], 'Living Room')
-        pool = self.module.EndDeviceOverride(self.entry, 'pool', self.module.overridable_devices(self.entry)['pool'])
-        self.assertEqual(pool._attr_translation_key, 'end_override')
+        pool = self.module.DeviceOverrideTime(self.entry, 'pool', self.module.overridable_devices(self.entry)['pool'])
+        self.assertEqual(pool._attr_translation_key, 'override_time')
 
     async def test_the_controls_show_only_while_overridden(self):
         row = self.module.overridable_devices(self.entry)['device:aircon']
         ends = self.module.DeviceOverrideEnds(self.entry, 'device:aircon', row)
-        end = self.module.EndDeviceOverride(self.entry, 'device:aircon', row)
-        self.assertFalse(ends.available or end.available)
+        time = self.module.DeviceOverrideTime(self.entry, 'device:aircon', row)
+        self.assertFalse(ends.available or time.available)
         self.assertIsNone(ends.native_value)
+        self.assertIsNone(time.native_value)
         self.overrides['device:aircon'] = {'expires_at': self.ends, 'started_at': self.ends,
                                            'changed': {'climate.living_room_aircon': 'heat'}}
-        self.assertTrue(ends.available and end.available)
+        self.assertTrue(ends.available and time.available)
         self.assertEqual(ends.native_value, datetime.fromisoformat(self.ends))
-        await end.async_press()
-        self.service.end_device_override.assert_awaited_once_with('device:aircon')
+        self.assertEqual(time.native_value, 40)
+        await time.async_set_native_value(0)
+        self.service.set_device_override_minutes.assert_awaited_once_with('device:aircon', 0)
         self.entry.runtime_data.online = False
         self.assertFalse(ends.available)
 

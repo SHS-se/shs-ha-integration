@@ -1,13 +1,15 @@
-"""Per-device override controls: when the override ends, and End override.
+"""Per-device override controls: when the override ends, and its remaining time.
 
 User requirement, 11 December 2026 (docs/control-continuity.md): a change made
 outside SHS starts a timed override of that one device. Both controls are on the
 device's own page beside its execution-mode select, and are unavailable unless
-that device is overridden.
+that device is overridden. Setting the override time to 0 ends the override;
+there is no separate End override button (removed the same day).
 """
 from datetime import datetime, timedelta
+from math import ceil
 
-from homeassistant.components.button import ButtonEntity
+from homeassistant.components.number import NumberDeviceClass, NumberEntity, NumberMode
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
 from homeassistant.core import callback
 from homeassistant.exceptions import HomeAssistantError
@@ -118,11 +120,26 @@ class DeviceOverrideEnds(DeviceOverrideEntity, SensorEntity):
         return {'started_at': override.get('started_at'), 'changed': override.get('changed') or None}
 
 
-class EndDeviceOverride(DeviceOverrideEntity, ButtonEntity):
-    kind = 'end_override'
+class DeviceOverrideTime(DeviceOverrideEntity, NumberEntity):
+    """Minutes left of the device's override; 0 ends it."""
+    kind = 'override_time'
+    _attr_device_class = NumberDeviceClass.DURATION
+    _attr_native_unit_of_measurement = 'min'
+    _attr_mode = NumberMode.BOX
+    _attr_native_min_value = 0
+    _attr_native_max_value = 7 * 24 * 60
+    _attr_native_step = 1
 
-    async def async_press(self):
+    @property
+    def native_value(self):
+        override = self.override
+        if not override:
+            return None
+        remaining = (datetime.fromisoformat(override['expires_at']) - datetime.now().astimezone()).total_seconds()
+        return max(0, ceil(remaining / 60))
+
+    async def async_set_native_value(self, value):
         try:
-            await self.entry.runtime_data.service.end_device_override(self.owner)
+            await self.entry.runtime_data.service.set_device_override_minutes(self.owner, value)
         except (AdmissionPending, GatewayConflict, ValueError) as error:
             raise HomeAssistantError(str(error)) from error

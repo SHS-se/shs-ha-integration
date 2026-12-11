@@ -158,17 +158,17 @@
       },
       "ev_override_hours": {
         "name": "Hours to charge target"
+      },
+      "override_time": {
+        "name": "Override time"
+      },
+      "heater_override_time": {
+        "name": "{device} override time"
       }
     },
     "button": {
       "ev_override_end": {
         "name": "End charge override"
-      },
-      "end_override": {
-        "name": "End override"
-      },
-      "heater_end_override": {
-        "name": "End {device} override"
       }
     },
     "sensor": {

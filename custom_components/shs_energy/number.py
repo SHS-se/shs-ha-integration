@@ -5,6 +5,7 @@ from homeassistant.components.number import NumberDeviceClass, NumberEntity, Num
 
 from .heating_entities import HeatingEntity, setup_heating_entities
 from .ev_override_entities import EvOverrideEntity, setup_ev_override_entities
+from .override_entities import DeviceOverrideTime, setup_override_entities
 
 
 class HeatingNumber(HeatingEntity, NumberEntity):
@@ -88,3 +89,4 @@ async def async_setup_entry(hass, entry, async_add_entities):
         HeatingNumber(entry, owner, row, field) for field in ('target', 'minutes')])
     await setup_ev_override_entities(hass, entry, lambda entry: [
         EvOverrideNumber(entry, field) for field in ('target', 'hours')], async_add_entities)
+    await setup_override_entities(hass, entry, async_add_entities, DeviceOverrideTime)

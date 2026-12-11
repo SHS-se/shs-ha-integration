@@ -12,7 +12,8 @@ from .gateway_journal import AdmissionPending, ConfigurationPending, GatewayConf
 from .native_configuration import native_options
 from .gateway_stream import GatewayConnection
 from .command_transport import settled, settle_task
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from math import isfinite
 
 from .heating_overrides import DEFAULT_MINUTES, active_heating, active_room_heating, heating_binding, heating_room
 from .native_commands import finite
@@ -115,6 +116,32 @@ class GatewayService:
                 await physical.ownership.save()
         if override.get('room') is not None:
             await self.change_heating(dict(owner=override['room'], field='resume', value=None))
+        self.heating_changed()
+
+    async def set_device_override_minutes(self, owner, minutes):
+        """Set how long a device's override has left; 0 ends it.
+
+        A room setpoint override covering the heater takes the same time.
+        """
+        if type(minutes) not in (int, float) or not isfinite(minutes):
+            raise ValueError('Enter a whole number of minutes')
+        minutes = int(round(minutes))
+        if minutes <= 0:
+            return await self.end_device_override(owner)
+        if not self.active or self.closed:
+            raise AdmissionPending('SHS is reconnecting')
+        override = self.device_override(owner)
+        if override is None:
+            raise ValueError('This device has no override to change')
+        physical = self.physical
+        async with physical.lock:
+            row = (physical.ownership.records.get(owner) or {}).get('manual_override')
+            now = datetime.now(timezone.utc)
+            if row is not None and now < datetime.fromisoformat(row['expires_at']):
+                row['expires_at'] = (now + timedelta(minutes=minutes)).isoformat()
+                await physical.ownership.save()
+        if override.get('room') is not None:
+            await self.change_heating(dict(owner=override['room'], field='minutes', value=minutes))
         self.heating_changed()
 
     def heating_inventory(self):
