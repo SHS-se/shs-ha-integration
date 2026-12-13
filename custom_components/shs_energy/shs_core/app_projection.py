@@ -1,5 +1,6 @@
 """Read-only app contract. No control, configuration or persistence mutations."""
 from copy import deepcopy
+from datetime import datetime
 from urllib.parse import urlencode
 
 PROTOCOL_VERSION = 2
@@ -13,14 +14,74 @@ SLOT_FIELDS = (
 )
 
 
+DRIVEN_MODES = {"control_verification", "controlling"}
+
+
+def _instant(stamp):
+    """A plan timestamp as epoch seconds, or None when it cannot be read."""
+    try:
+        return datetime.fromisoformat(str(stamp).replace("Z", "+00:00")).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def _number(value):
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) and value == value else None
+
+
+def room_forecasts(plan, source):
+    """The rooms the plan drives, as the website's controlledRooms selects them.
+
+    Each room's forecast is its state at the end of a quarter, keyed by that
+    quarter's start. A projection that cannot be read leaves the chart without
+    rooms; it never withholds the schedule.
+    """
+    rooms, by_start = [], {}
+    try:
+        projection = source.get("thermal_projection") or {}
+        scope = source.get("operating_scope") or plan.get("operating_scope") or {}
+        modes, owners = scope.get("modes") or {}, scope.get("device_owners") or {}
+        starts = [_instant(start) for start in projection.get("starts") or []]
+        zones = list(projection.get("zones") or [])
+    except (AttributeError, TypeError):
+        return rooms, by_start
+    for zone in zones:
+        try:
+            keys = [key for key in zone.get("device_keys") or [] if isinstance(key, str)]
+            if not isinstance(zone.get("key"), str) or not any(
+                    modes.get(owners.get(key, key)) in DRIVEN_MODES for key in keys):
+                continue
+            planned, comfort = list(zone.get("planned_temperature_c") or []), list(zone.get("comfort_min_c") or [])
+        except (AttributeError, TypeError):
+            continue  # One unreadable room leaves the other rooms intact.
+        rooms.append({"key": zone["key"], "name": zone.get("name") or zone["key"], "device_keys": keys})
+        for index, start in enumerate(starts):
+            if start is None:
+                continue
+            at = by_start.setdefault(start, ({}, {}))
+            at[0][zone["key"]] = _number(planned[index]) if index < len(planned) else None
+            at[1][zone["key"]] = _number(comfort[index]) if index < len(comfort) else None
+    return rooms, by_start
+
+
 def schedule(plan, operation):
     """Keep household forecasts and execution forecasts explicitly separate."""
     if not plan or operation["state"] not in {"ready", "advisory_only"}:
         return None
+    rooms = {}
     def series(source):
-        return [{**{key: deepcopy(slot.get(key)) for key in SLOT_FIELDS},
-                 "temperatures_c": {"pool": slot.get("pool_temperature_c")}}
-                for slot in source["plans"]["priority"]["slots"]]
+        found, by_start = room_forecasts(plan, source)
+        for room in found:
+            rooms.setdefault(room["key"], room)
+        result = []
+        for slot in source["plans"]["priority"]["slots"]:
+            planned, comfort = by_start.get(_instant(slot.get("start")), ({}, {}))
+            result.append({**{key: deepcopy(slot.get(key)) for key in SLOT_FIELDS},
+                           "temperatures_c": {"pool": slot.get("pool_temperature_c")},
+                           # A room with no forecast for an interval is a gap, never inferred.
+                           "room_temperatures_c": {room["key"]: planned.get(room["key"]) for room in found},
+                           "room_comfort_min_c": {room["key"]: comfort.get(room["key"]) for room in found}})
+        return result
     # Adapt published temperatures to named series; the chart need not know
     # which device produced them. Missing forecasts stay missing, never inferred.
     pool = plan.get("pool")
@@ -34,12 +95,15 @@ def schedule(plan, operation):
     if not pool and not any(slot.get("pool_temperature_c") is not None
                             for slot in plan["plans"]["priority"]["slots"]):
         temperatures = []
+    household = series(plan)
+    execution = series(plan["execution_plan"]) if plan.get("execution_plan") else None
     return {
         **{key: plan.get(key) for key in ("plan_id", "issued_at", "valid_until", "binding_until", "timezone")},
         "temperatures": temperatures,
+        "rooms": list(rooms.values()),
         "currency": "SEK",  # The current API contract explicitly uses *_sek fields.
-        "household": series(plan),
-        "execution": series(plan["execution_plan"]) if plan.get("execution_plan") else None,
+        "household": household,
+        "execution": execution,
         "devices": [{key: d.get(key) for key in ("key", "name", "category")}
                     for d in plan.get("device_models", [])],
     }

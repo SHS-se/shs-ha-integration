@@ -97,12 +97,72 @@ chart is accessible or fast. Keyboard controls and a table remain SHS responsibi
 **Outcome, 2 October 2026.** The schedule was built in ECharts and compared with
 the website on real SHS data. It was harder to read: one legend-less canvas of
 similar lines, no band labels, and a tooltip listing every series. The Schedule
-screen now draws the website's own five-panel SVG (`web/src/plan-chart/`), using
+screen now draws the website's own panelled SVG (`web/src/plan-chart/`), using
 the website's geometry, price-band and power-flow modules unchanged, the same
 palette, and the same tooltip. ECharts remains for the ordinary single-plot
 observation and resource charts. `web/src/plan-chart/` imports nothing from the
 rest of the app except the wire types, so it is the unit a shared package would
 carry once the website's chart is ready to consume it too.
+
+**Outcome, 14 December 2026: the chart is a fixed window.** Owner's request,
+from a phone: the tooltip should stay up after a tap, a finger dragged along the
+chart or along the tooltip should move the reading, two fingers should zoom and
+move a fixed window "like a map", the labels should be inside that window, and
+the chart should match the website's, which had room temperature forecasts and
+a key for every series that the app's chart lacked.
+
+What was built, and the choices made in building it:
+
+- **Drawn at its own width.** The SVG's view box is the width of its card
+  (`ResizeObserver`), as on the website, so text is 10 to 11 px on every
+  screen. Before, a 1160-unit drawing was scaled into a 760 px strip that
+  scrolled sideways, which shrank its text to two thirds and left the headings
+  and the end labels outside the visible part. Nothing scrolls sideways now.
+- **Zoom is time only** (`view-window.ts`). A pinch changes how much time the
+  window holds, between the whole plan (or the picked day) and two hours. Each
+  panel keeps its own value axis, heading and key in place, and only the
+  plotted data moves under them, clipped to the plot. A map zooms both ways
+  because both of its axes are distance; here that would scale the labels off
+  the screen again, which is the problem being fixed. Time ticks get finer as
+  the window narrows (down to 15 minutes), and the axis always names the day.
+- **One finger reads, two fingers move.** A tap pins the reading on that
+  interval and selects it for the inspector. A horizontal drag moves the
+  reading; a drag along the pinned card does the same by the same distance,
+  with the card staying put. Two fingers zoom around the time under them and
+  pan in the same gesture. A vertical one-finger drag is left to the page, so
+  a chart taller than the screen can never trap a scroll. A second tap on the
+  interval, the card's close button or Escape puts the reading away.
+- **Touch is handled with native touch events**, not pointer events. The chart
+  needs to keep the page still under a horizontal drag and under every
+  two-finger gesture, including one that moves straight down, while leaving a
+  one-finger vertical drag to the browser. `touch-action: pan-y` lets the browser
+  scroll on any vertical drag, whatever the number of fingers; a non-passive
+  `touchmove` that declines the gesture keeps it. React attaches its touch listeners passively,
+  so the listeners are attached directly.
+- **The pinned card sits above the finger**, where a hand does not cover it,
+  and below when there is no room above. A long reading scrolls inside the
+  card rather than covering the screen.
+- **Zoom without touch:** the −, + and Show all buttons, the plus, minus and
+  zero keys, a trackpad pinch (a wheel with the control key), a sideways wheel,
+  and dragging a zoomed window with the mouse. Arrow keys take the window
+  along when they step past its edge.
+- **Every series is named inside the window** (`chart-key.ts`). The website's
+  key is a column beside the panels, which a phone has no room for. Each panel
+  carries its key under its heading instead, wrapped to the chart's width, with
+  the same values the website shows: energy for flows and loads, the last value
+  for prices, stores and temperatures. On a phone the names written inside
+  bands are left out, since the key does that job without covering the plot.
+- **Room temperature is a panel of its own**, as on the website: each driven
+  room's forecast dashed, in its heater's band colour, over its comfort minimum
+  dotted. `app_projection.py` selects rooms as the website's `controlledRooms`
+  does (a room with a device in Controlling or Verification) and sends each
+  room's state at the end of an interval. A room with no forecast for an
+  interval is a gap. An unreadable projection leaves the chart without rooms
+  and never withholds the schedule.
+
+Verified in Chromium with real touch input (`web/tests/plan-chart-touch.spec.ts`).
+Not verified in Safari's engine, which the Home Assistant app on an iPhone
+uses: its browser could not be installed where this was built.
 
 ## Schedule: one time axis, progressively deeper evidence
 

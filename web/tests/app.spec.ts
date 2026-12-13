@@ -51,7 +51,7 @@ test('branded ingress dashboard, navigation, schedule inspection and themes',asy
   const chart=page.getByRole('img',{name:/Price, power flows, consumption, storage and temperature/});
   await expect(chart).toBeVisible();
   await expect(page.locator('canvas')).toHaveCount(0);
-  await expect(chart.getByText('Pool heater')).toBeVisible();
+  await expect(chart.getByText('Pool heater').first()).toBeVisible();
   await page.getByRole('button',{name:'Next →'}).click();
   await expect(page.getByLabel('Selected interval')).toHaveValue('1');
   await page.getByRole('button',{name:'Show data table'}).click();
