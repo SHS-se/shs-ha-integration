@@ -173,7 +173,8 @@ from .heating_lineage import validate_heating_lineage, heating_source_segments, 
 from .room_thermometers import (present_key, wire as room_thermometer_wire, timeline as room_thermometer_timeline,
     changed_from as room_thermometers_changed_from, normalised as room_thermometer_lists,
     further_normalised, further_timeline, further_changed_from)
-from .room_thermometer_group import Member as RoomGroupMember, RULES_REVISION as ROOM_GROUP_RULES_REVISION, report_step
+from .room_thermometer_group import (Member as RoomGroupMember, RULES_REVISION as ROOM_GROUP_RULES_REVISION,
+    finest_step, lag_limit, report_step, stuck_after)
 from .thermal import (
     HOUSE_HISTORY_KEY,
     ROOM_TEMPERATURE_FLATLINE_HOURS,
@@ -247,6 +248,26 @@ PLANNING_BANNER_BY_REMEDY: dict[str, tuple[str, str, dict[str, Any]]] = {
         {"kind": "none"},
     ),
 }
+
+
+def _stuck_thermometer_detail(finest_step_c) -> str:
+    """Why a room thermometer that stopped changing is left out, with its step when that is known."""
+    hours = f"{round(stuck_after(finest_step_c) / timedelta(hours=1), 1):g}"
+    known = type(finest_step_c) in (int, float) and finest_step_c > 0
+    kind = f"a thermometer that reports in steps of {finest_step_c:g} °C" if known else "a thermometer"
+    return (f"It has shown one value for more than {hours} hours, longer than {kind} normally goes without a change, "
+            "so its readings are left out until it reports a new temperature.")
+
+
+def _lagging_thermometer_detail(place, source) -> str:
+    """Why a room thermometer that shows one value while the room moves on is left out."""
+    steps = [value for value in (source.get("step_c"), source.get("finest_step_c")) if type(value) in (int, float) and value > 0]
+    kind = f"a thermometer that reports in steps of {max(steps):g} °C" if steps else "this thermometer"
+    moved = source.get("room_moved_c")
+    far = f"at least {moved:g} °C" if type(moved) in (int, float) else "further"
+    return (f"By its other thermometers {place} has moved {far} since this one last changed, more than the "
+            f"{lag_limit(source.get('step_c'), source.get('finest_step_c')):g} °C {kind} may miss, "
+            "so its readings are left out while that lasts.")
 
 
 class SupplierPricesUnavailable(Exception):
@@ -575,8 +596,15 @@ class Household:
                 if source.get("state") == "stuck":
                     items.append({"key": f"room_thermometer_stuck:{entity}", "stage": "sensor_diagnostics",
                         "severity": "warning", "title": f"{named(entity)}: temperature has stopped changing",
-                        "detail": f"The other thermometers in {place} have moved since this one last changed, so its readings are left out.",
+                        "detail": _stuck_thermometer_detail(source.get("finest_step_c")),
                         "next_step": "Check the sensor battery and connection. It is used again as soon as it reports a new temperature.",
+                        "fix": {"kind": "entity", "entity_id": entity}})
+                elif source.get("state") == "lagging":
+                    items.append({"key": f"room_thermometer_lagging:{entity}", "stage": "sensor_diagnostics",
+                        "severity": "warning", "title": f"{named(entity)}: temperature is not following the room",
+                        "detail": _lagging_thermometer_detail(place, source),
+                        "next_step": "Check the sensor battery and connection. It is used again as soon as it reports a new temperature, "
+                                     "or the room is back near the temperature it shows.",
                         "fix": {"kind": "entity", "entity_id": entity}})
             if status.get("reason") == "disagree":
                 items.append({"key": f"room_thermometers_disagree:{room}", "stage": "sensor_diagnostics",
@@ -1772,13 +1800,15 @@ class Household:
                 _LOGGER.debug("Room thermometer reports unavailable: %s", error)
                 history = None
             for entity in entities:
-                known = (kept.get(entity) or {}).get("step_c")
+                known, finest = (kept.get(entity) or {}).get("step_c"), (kept.get(entity) or {}).get("finest_step_c")
                 if history is None:
                     # Asked again in a quarter of an hour, not at every capture.
-                    kept[entity] = {"at": end - timedelta(days=1) + timedelta(minutes=15), "step_c": known}
+                    kept[entity] = {"at": end - timedelta(days=1) + timedelta(minutes=15), "step_c": known, "finest_step_c": finest}
                     continue
-                step = report_step([numeric_value(state) for _, state, _ in sorted(history.get(entity, ()), key=lambda row: row[0])])
-                kept[entity] = {"at": end, "step_c": step if step is not None else known}
+                reports = [numeric_value(state) for _, state, _ in sorted(history.get(entity, ()), key=lambda row: row[0])]
+                step, smallest = report_step(reports), finest_step(reports)
+                kept[entity] = {"at": end, "step_c": step if step is not None else known,
+                                "finest_step_c": smallest if smallest is not None else finest}
         finally:
             self._room_thermometer_step_reads.pop("started", None)
 
@@ -1843,7 +1873,7 @@ class Household:
         room_air_probes: dict[str, str], outdoor_entity: str | None,
         start: datetime, end: datetime,
         read_energy, probe_topology=None, peak_statistics=None, probe_keys=None,
-        room_groups=None, group_steps=None, reference_since=None, group_memory=None,
+        room_groups=None, group_steps=None, reference_since=None, group_memory=None, group_finest=None,
     ) -> HeatingHistoryCapture:
         """Native learning evidence, using the normal counter settlement owner."""
         return await capture_heating_history(
@@ -1852,7 +1882,7 @@ class Household:
             room_air_probes=room_air_probes, outdoor_entity=outdoor_entity,
             start=start, end=end, probe_topology=probe_topology, peak_statistics=peak_statistics,
             probe_keys=probe_keys, room_groups=room_groups, group_steps=group_steps, reference_since=reference_since,
-            group_memory=group_memory,
+            group_memory=group_memory, group_finest=group_finest,
         )
 
     async def _heating_history_upload(self, options, devices, end, cursor, *, include_history=True, lineage=None, stored=None,
@@ -1897,6 +1927,9 @@ class Household:
         sources = await prepare_heating_counter_evidence(self.ports.history, sources, lineage, ledger, end)
         group_steps = self._room_thermometer_steps({member.entity_id for listed in members.values()
             for member in listed} | {sources.room_air_probes[room] for room in members}, end) if members else {}
+        # Read after the steps: a source no longer in a group has been dropped from the record.
+        group_finest = {entity: row["finest_step_c"] for entity, row in self._room_thermometer_step_record.items()
+                        if type(row.get("finest_step_c")) in (int, float)} if members else {}
         # Durable evidence must precede derived observations, including a
         # partial successful refresh followed by an unavailable source.
         await self._store.async_save(stored)
@@ -2122,7 +2155,7 @@ class Household:
                 bindings=bindings, device_statistics={key: resolved.device_statistics[key]
                     for binding in bindings for key in binding.device_keys if key in resolved.device_statistics},
                 room_air_probes=resolved.room_air_probes, outdoor_entity=resolved.outdoor_entity,
-                probe_keys=resolved.probe_keys, room_groups=members, group_steps=group_steps,
+                probe_keys=resolved.probe_keys, room_groups=members, group_steps=group_steps, group_finest=group_finest,
                 group_memory=self._room_group_memory,
                 reference_since={room: serving_since(room, resolved.room_air_probes[room], segment.start)
                                  for room in members if room in resolved.room_air_probes},

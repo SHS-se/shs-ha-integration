@@ -59,7 +59,7 @@ def current_room_temperature(reference, read, unit, group=None):
         return room_temperature(reference, state.state, state.attributes, unit)
     if group.get('reference') != reference:
         raise ValueError('The thermometer group is awaiting calibration for the selected room sensor')
-    following, notes, steps = [], [], {}
+    following, notes, steps, lagging = [], [], {}, []
     for entity, calibration in {reference: {}, **sources}.items():
         state = read(entity)
         if state is None or state.state in ('unknown', 'unavailable'):
@@ -79,7 +79,14 @@ def current_room_temperature(reference, read, unit, group=None):
             notes.append((entity, 'absent'))
             continue
         steps[entity] = calibration.get('step_c')
-        following.append((entity, value - (calibration.get('offset_c', 0) if entity != reference else 0)))
+        # A source found not to be following the room is set aside until its value changes.
+        behind = calibration.get('state') == 'lagging' and (changed is None or changed <= datetime.fromisoformat(group['at']))
+        (lagging if behind else following).append((entity, value - (calibration.get('offset_c', 0) if entity != reference else 0)))
+    # Never the last source: with no other to form the value it is used as before.
+    if following:
+        notes.extend((entity, 'lagging') for entity, _ in lagging)
+    else:
+        following = lagging
     agreement = lambda entity: max(TOLERANCE_FLOOR_C, 3 * sources.get(entity, {}).get('spread_c', 0))
     resolved = form_readings(reference, following, steps, steps.get(reference) or DEFAULT_STEP_C, agreement, notes)
     if resolved.value is None:

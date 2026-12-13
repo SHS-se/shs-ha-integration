@@ -91,6 +91,25 @@ test('adds, redates and removes a further thermometer and says what each source 
   await expect(editor.locator('.thermometer-group')).toHaveCount(0);
 });
 
+test('says when a thermometer is not following the room', async ({page}) => {
+  const probe = 'sensor.synthetic_hall_temperature';
+  await page.route('**/api/configuration/get', async route => {
+    const base = await (await route.fetch()).json();
+    await route.fulfill({json: {...base, rooms: {hall: 'Hall'}, devices: [],
+      entities: [{entity_id: probe, name: 'Hall probe', domain: 'sensor', area_id: 'hall', device_class: 'temperature', state_class: 'measurement', unit: '°C'}],
+      configuration: {...base.configuration, rooms: {hall: {temperature_entity_id: probe}}},
+      room_thermometers: {hall: {entries: [{name: 'Hall probe', from: null, present: true}], moved_to: null, moved_at: null,
+        more: [{entity_id: 'sensor.synthetic_floor', name: 'Hall floor sensor', from: '2026-03-01T08:00:00.000Z', state: 'lagging', step_c: 0.5, offset_c: 0, spread_c: 0.3, hours: 168}],
+        own: {state: 'measuring', step_c: 0.1}, reading: {at: '2026-03-10T10:00:00+00:00', value: 19.4, reason: null}}}}});
+  });
+  await page.goto('./#settings');
+  const editor = page.locator('shs-configuration-editor');
+  await editor.getByRole('button', {name: 'Rooms', exact: true}).click();
+  await expect(editor.locator('.thermometer-group [data-group-state]')).toHaveText(
+    "Not following the room: it still shows one temperature while the room's other thermometers have moved on. " +
+    'Its readings are left out while that lasts. Reads the same as the probe. Reports in steps of about 0.5 °C.');
+});
+
 test('says when none of a room\'s thermometers gives a usable reading', async ({page}) => {
   const probe = 'sensor.synthetic_hall_temperature';
   await page.route('**/api/configuration/get', async route => {

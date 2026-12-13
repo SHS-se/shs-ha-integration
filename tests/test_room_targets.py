@@ -58,6 +58,27 @@ class RoomTargetTests(TestCase):
         with self.assertRaises(ValueError):
             current_room_temperature('sensor.primary', states.get, '°C', group)
 
+    def test_a_source_found_not_following_the_room_is_set_aside_but_never_as_the_last(self):
+        from datetime import datetime, timezone
+        at = datetime(2026, 3, 1, tzinfo=timezone.utc)
+        states = {'sensor.primary':State(18, unit_of_measurement='°C'), 'sensor.secondary':State(15, unit_of_measurement='°C')}
+        for state in states.values():
+            state.last_changed = at
+        group = {'reference':'sensor.primary', 'at':at.isoformat(), 'sources': {'sensor.primary': {'step_c':.1, 'state':'measuring'},
+            'sensor.secondary': {'step_c':.1, 'offset_c':-1, 'spread_c':.1, 'state':'lagging'}}}
+        # Two degrees apart they would disagree; the one that stopped following is left out instead.
+        self.assertEqual(current_room_temperature('sensor.primary', states.get, '°C', group), 18)
+        # With no other source it is used as before.
+        states['sensor.primary'].state = 'unavailable'
+        self.assertEqual(current_room_temperature('sensor.primary', states.get, '°C', group), 16)
+        # Once it reports again it counts as any other source.
+        states['sensor.primary'].state = '18'
+        states['sensor.secondary'].state, states['sensor.secondary'].last_changed = '17', at.replace(hour=1)
+        self.assertEqual(current_room_temperature('sensor.primary', states.get, '°C', group), 18)
+        states['sensor.secondary'].state = '15'
+        with self.assertRaises(ValueError):
+            current_room_temperature('sensor.primary', states.get, '°C', group)
+
 
 class RoomFloorExecutionTests(IsolatedAsyncioTestCase):
     asyncSetUp = fixtures.HeatingOverridesTests.asyncSetUp

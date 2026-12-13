@@ -1889,6 +1889,7 @@ class ShsEnergyConfigPanel extends HTMLElement {
     if (source.step_c !== null && source.step_c !== undefined) facts.push(`Reports in steps of about ${degrees(source.step_c)}.`);
     const states = own ? {
       stuck: "The probe has stopped changing. Its readings are left out until it reports a new temperature.",
+      lagging: "The probe is not following the room: it still shows one temperature while the room's other thermometers have moved on. Its readings are left out while that lasts.",
       absent: "The probe is not reporting.",
       left_out: "Left out just now: it reads differently from the room's other thermometers.",
     } : {
@@ -1898,6 +1899,7 @@ class ShsEnergyConfigPanel extends HTMLElement {
       watching: `Only checks whether the probe has stopped.${source.spread_c !== null && source.spread_c !== undefined ? ` It strays ${degrees(source.spread_c)} from the probe, too far to stand in for it.` : ""}`,
       learning: "Needs a day of readings beside the probe before it is used.",
       stuck: "Has stopped changing. Its readings are left out until it reports a new temperature.",
+      lagging: "Not following the room: it still shows one temperature while the room's other thermometers have moved on. Its readings are left out while that lasts.",
       left_out: "Left out just now: it reads differently from the room's other thermometers.",
       absent: "Not reporting.",
     };

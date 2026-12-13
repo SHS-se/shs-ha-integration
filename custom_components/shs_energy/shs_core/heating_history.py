@@ -453,9 +453,9 @@ def _native_hours(rows, start: datetime, end: datetime):
     return values
 
 
-def _group_status(reference, members, resolution, learned, steps, at):
+def _group_status(reference, members, resolution, learned, steps, finest, at):
     """What the room's settings show for each source of its group."""
-    notes = dict(resolution.notes)
+    notes, moved = dict(resolution.notes), dict(resolution.lags)
     sources = {}
     for entity in dict.fromkeys([reference, *(member.entity_id for member in members if member.counts(at))]):
         known = learned.get(entity)
@@ -465,6 +465,8 @@ def _group_status(reference, members, resolution, learned, steps, at):
         else:
             state = notes.get(entity, "ready")
         sources[entity] = {"state": state, "step_c": (steps or {}).get(entity),
+            "finest_step_c": (finest or {}).get(entity),
+            **({"room_moved_c": moved[entity]} if state == "lagging" and entity in moved else {}),
             **({"offset_c": known.offset_c, "spread_c": known.spread_c, "hours": known.hours} if known else {})}
     return {"reference": reference, "at": at.isoformat(), "value": resolution.value, "reason": resolution.reason, "sources": sources}
 
@@ -479,6 +481,7 @@ async def capture_heating_history(
     probe_keys: Mapping[str, str] | None = None,
     room_groups: Mapping[str, Sequence[Member]] | None = None,
     group_steps: Mapping[str, float] | None = None,
+    group_finest: Mapping[str, float] | None = None,
     reference_since: Mapping[str, datetime | None] | None = None,
     group_memory: dict | None = None,
 ) -> HeatingHistoryCapture:
@@ -591,7 +594,7 @@ async def capture_heating_history(
                                        for at, mean in temperatures[duration].get(entity, {}).items()}
                               for entity in [reference, *(member.entity_id for member in members)]}
                     resolved[room, duration] = resolve_room_group(reference, members, earlier, window,
-                        steps=group_steps, reference_since=since)
+                        steps=group_steps, finest=group_finest, reference_since=since)
                 # An offset is kept from the last time both sources were healthy.
                 # When the last week does not hold a day of that, look further back.
                 learned = resolved[room, 3600][1] or resolved[room, 900][1]
@@ -608,7 +611,7 @@ async def capture_heating_history(
             unread += sum(1 for resolution in resolutions.values() if resolution.value is None)
             if resolutions and (duration == 900 or room not in group_status):
                 latest = max(resolutions)
-                group_status[room] = _group_status(reference, groups[room], resolutions[latest], learned, group_steps, latest)
+                group_status[room] = _group_status(reference, groups[room], resolutions[latest], learned, group_steps, group_finest, latest)
     # Reuse the production area-median definition, with explicitly selected
     # room air sensors. A duplicated probe has one physical vote.
     area_by_entity = {entity: room for room, entity in sorted(room_air_probes.items())}

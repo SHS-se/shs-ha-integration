@@ -9,14 +9,15 @@ from unittest.mock import AsyncMock, patch
 
 from test_heating_history import PROBES, Recorder, binding, capture, owner, source_fixture
 from household_fixture import Rig
-from shs_core.heating_history import accepted_heating_cursor
+from shs_core.heating_history import _group_status, accepted_heating_cursor
 from shs_core.household_ports import HouseholdReadError
 from shs_core import room_thermometers as rt
-from shs_core.room_thermometer_group import Member, report_step, resolve
+from shs_core.room_thermometer_group import Member, finest_step, lag_limit, report_step, resolve, stuck_after
 
 BEGIN = datetime(2026, 3, 1, tzinfo=timezone.utc)
 WINDOW = BEGIN + timedelta(days=9)
 END = WINDOW + timedelta(days=1)
+HOUR = timedelta(hours=1)
 OWN, FINE, COARSE, CEILING, THIRD = "sensor.air_a", "sensor.second_air", "sensor.alarm_air", "sensor.ceiling_air", "sensor.third_air"
 STEPS = {OWN: 0.5, FINE: 0.5, THIRD: 0.5, COARSE: 1.0, CEILING: 1.0}
 
@@ -266,6 +267,172 @@ class RoomThermometerGroupTests(unittest.TestCase):
         self.assertAlmostEqual(report_step(reports(coarse)), 1.0, delta=0.07)
         self.assertIsNone(report_step([20.0, 20.5, 20.5, None, 20.5, 21.0]))
 
+    def test_a_finest_step_is_the_smallest_change_a_source_reports(self):
+        reports = lambda held: [value for index, value in enumerate(held) if value is not None and (not index or value != held[index - 1])]
+        # A sensor that reports once the room has moved half a degree still reports to a hundredth.
+        fine = reports(Sensor().held(4 * 1440))
+        self.assertAlmostEqual(report_step(fine), 0.5, delta=0.05)
+        self.assertEqual(finest_step(fine), 0.01)
+        self.assertEqual(finest_step(reports(Sensor(step=1.0, heartbeat=60, resolution=0.0625).held(4 * 1440))), 0.06)
+        self.assertEqual(finest_step(reports(Sensor(heartbeat=30, resolution=0.5).held(4 * 1440))), 0.5)
+        # Too few changes say nothing, and a value shown again is no change.
+        self.assertIsNone(finest_step([20.0, 20.5, 20.5, None, 20.5, 21.0]))
+        self.assertIsNone(finest_step([20.0, "unavailable", 20.0] * 40))
+
+    def test_the_stuck_time_is_three_hours_for_a_fine_source_and_longer_in_proportion_for_a_coarse_one(self):
+        self.assertEqual(stuck_after(0.01), timedelta(hours=3))
+        self.assertAlmostEqual(stuck_after(0.06) / HOUR, 14.4)
+        self.assertEqual(stuck_after(0.5), timedelta(hours=120))
+        self.assertEqual(stuck_after(1.0), timedelta(hours=240))
+        # Not known, or no step at all: three hours, as for every source before the time scaled.
+        for unknown in (None, 0, -0.5, float("nan"), "0.5", True):
+            self.assertEqual(stuck_after(unknown), timedelta(hours=3), unknown)
+        # No figure makes the rule fail.
+        self.assertEqual(stuck_after(float("inf")), timedelta.max)
+        self.assertEqual(stuck_after(1e300), timedelta.max)
+
+    def steady(self, finest, hours):
+        """A room that drifts slowly: its own sensor moves, a further one shows one value from BEGIN on."""
+        end = BEGIN + timedelta(hours=hours)
+        start = end - timedelta(hours=24)
+        own = lambda at: 12.0 + 0.004 * ((at - BEGIN) / HOUR)
+        moving = lambda at, seconds: (own(at), own(at), own(at + timedelta(seconds=seconds)))
+        hourly = {OWN: {BEGIN + n * HOUR: moving(BEGIN + n * HOUR, 3600) for n in range(hours - 24)},
+                  COARSE: {BEGIN + n * HOUR: (12.5, 12.5, 12.5) for n in range(hours - 24)}}
+        quarters = [start + n * timedelta(minutes=15) for n in range(96)]
+        window = {OWN: {at: moving(at, 900) for at in quarters}, COARSE: {at: (12.5, 12.5, 12.5) for at in quarters}}
+        result, _ = resolve(OWN, [Member(COARSE)], hourly, window, steps={OWN: 0.5, COARSE: 1.0}, finest=finest)
+        self.assertTrue(all(resolution.used == (OWN,) for resolution in result.values()), "the room is read from its own sensor throughout")
+        return {at - BEGIN: notes(resolution).get(COARSE) for at, resolution in result.items()}
+
+    def test_a_coarse_source_in_a_steady_room_is_not_stuck_until_its_own_longer_time(self):
+        coarse = {OWN: 0.01, COARSE: 0.5}
+        # Three to seven hours without a change, and a hundred, are ordinary for a source in half-degree steps.
+        for hours in (27, 31, 119):
+            states = self.steady(coarse, hours)
+            self.assertTrue(all(state != "stuck" for state in states.values()), hours)
+            self.assertEqual(max(states), timedelta(hours=hours, minutes=-15))
+        states = self.steady(coarse, 130)
+        self.assertEqual(min(since for since, state in states.items() if state == "stuck"), timedelta(hours=120))
+        self.assertTrue(all((state == "stuck") == (since >= timedelta(hours=120)) for since, state in states.items()))
+
+    def test_a_fine_source_that_shows_one_value_is_stuck_after_three_hours(self):
+        for finest in ({OWN: 0.01, COARSE: 0.01}, {OWN: 0.01, COARSE: 0.0125}):
+            states = self.steady(finest, 26)
+            self.assertEqual(min(since for since, state in states.items() if state == "stuck"), timedelta(hours=3), finest)
+            self.assertTrue(all((state == "stuck") == (since >= timedelta(hours=3)) for since, state in states.items()))
+        own = Sensor()
+        own.frozen_from = WINDOW + timedelta(hours=1)
+        sensors = {OWN: own, COARSE: Sensor(offset=-0.4, step=1.0, heartbeat=60, resolution=0.0625, phase=7)}
+        hourly = {entity: sensor.rows(BEGIN, WINDOW, 3600) for entity, sensor in sensors.items()}
+        window = {entity: sensor.rows(WINDOW, END, 900) for entity, sensor in sensors.items()}
+        result, _ = resolve(OWN, [Member(COARSE)], hourly, window, steps=STEPS, finest={OWN: 0.01, COARSE: 0.06})
+        noticed = min(at for at, resolution in result.items() if notes(resolution).get(OWN) == "stuck")
+        last_change = max(at for at, row in window[OWN].items() if at < noticed and row[1] != row[2])
+        self.assertEqual(noticed - (last_change + timedelta(minutes=15)), timedelta(hours=3))
+        self.assertTrue(all(OWN not in resolution.used for at, resolution in result.items() if at >= noticed))
+
+    def drifting(self, sources, *, steps, finest, hours=2):
+        """Two days in which every source follows the room, then ``hours`` in which each goes its own way.
+
+        ``sources`` gives, per source, how far it moves over those hours;
+        None for one that shows a single value throughout them.
+        """
+        start = BEGIN + timedelta(days=2)
+        room = lambda at: 18.0 + 1.5 * sin(2 * pi * ((at - BEGIN) / HOUR) / 24)
+        hourly = {source: {BEGIN + n * HOUR: (room(BEGIN + n * HOUR), room(BEGIN + n * HOUR) - 0.1, room(BEGIN + n * HOUR) + 0.1)
+                           for n in range(48)} for source in sources}
+        quarters = [start + n * timedelta(minutes=15) for n in range(4 * hours + 1)]
+        level = lambda source, at: 18.0 + sources[source] * ((at - start) / HOUR) / hours
+        window = {source: {at: (18.0, 18.0, 18.0) if sources[source] is None else
+                           (level(source, at), level(source, at) - 0.01, level(source, at) + 0.01) for at in quarters}
+                  for source in sources}
+        result, learned = resolve(OWN, [Member(source) for source in sources if source != OWN], hourly, window, steps=steps, finest=finest)
+        return [result[at] for at in quarters]
+
+    FINELY = ({OWN: 0.05, FINE: 0.05, THIRD: 0.05}, {OWN: 0.01, FINE: 0.01, THIRD: 0.01})
+
+    def test_a_fine_source_that_shows_one_value_while_the_room_moves_a_degree_is_lagging(self):
+        steps, finest = self.FINELY
+        self.assertEqual(lag_limit(0.05, 0.01), 0.75)
+        for stopped, moving in ((OWN, FINE), (FINE, OWN)):
+            result = self.drifting({stopped: None, moving: 1.0}, steps=steps, finest=finest)
+            # Well inside its three hours, so only the room's movement tells.
+            self.assertTrue(all(notes(resolution).get(stopped) != "stuck" for resolution in result))
+            self.assertEqual(notes(result[-1]).get(stopped), "lagging")
+            self.assertEqual(result[-1].used, (moving,))
+            # The other source's own allowance, three of its steps, is taken off what it says the room moved.
+            self.assertEqual(dict(result[-1].lags), {stopped: 0.85})
+            # Not before the room has moved further than the source may miss.
+            behind = [bool(resolution.lags) for resolution in result]
+            self.assertEqual(behind, sorted(behind))
+            self.assertEqual(behind.index(True), 8, "from 0.9 °C on: 0.75 and the other source's 0.15")
+            self.assertTrue(all(resolution.used == (OWN, FINE) for resolution in result[:8]))
+        # Downwards as well.
+        self.assertEqual(notes(self.drifting({OWN: None, FINE: -1.0}, steps=steps, finest=finest)[-1]).get(OWN), "lagging")
+
+    def test_a_coarse_source_is_not_lagging_while_the_room_moves_less_than_its_steps_allow(self):
+        steps, finest = {OWN: 0.05, COARSE: 0.5}, {OWN: 0.01, COARSE: 0.5}
+        self.assertEqual(lag_limit(0.5, 0.5), 1.5)
+        for moved in (0.4, -0.4, 1.0):
+            result = self.drifting({OWN: moved, COARSE: None}, steps=steps, finest=finest)
+            self.assertTrue(all(not resolution.lags and notes(resolution).get(COARSE) == "ready" for resolution in result), moved)
+        # Further apart than the two agree to, and not yet further than the coarse one may miss: rule 2, as before.
+        result = self.drifting({OWN: 1.6, COARSE: None}, steps=steps, finest=finest)
+        self.assertTrue(all(not resolution.lags for resolution in result))
+        self.assertEqual((result[-1].value, result[-1].reason), (None, "disagree"))
+        result = self.drifting({OWN: 1.8, COARSE: None}, steps=steps, finest=finest)
+        self.assertEqual((notes(result[-1]).get(COARSE), dict(result[-1].lags)), ("lagging", {COARSE: 1.65}))
+        self.assertEqual(result[-1].used, (OWN,))
+        # A source whose steps are not known is given a coarse one's allowance, and so is what it says of the room.
+        self.assertEqual(lag_limit(None, None), 1.5)
+        result = self.drifting({OWN: 2.9, COARSE: None}, steps={}, finest={})
+        self.assertTrue(all(not resolution.lags for resolution in result))
+
+    def test_a_source_is_not_judged_without_another_healthy_source_that_follows_the_room(self):
+        steps, finest = self.FINELY
+        # Alone, and beside a source that only watches: nothing says how far the room moved.
+        alone = self.drifting({OWN: None}, steps=steps, finest=finest)
+        self.assertTrue(all(resolution.used == (OWN,) and not resolution.lags and not resolution.notes for resolution in alone))
+        start = BEGIN + timedelta(days=2)
+        hourly = {OWN: {BEGIN + n * HOUR: (18.0 + n % 5 / 10, 17.9, 18.6) for n in range(48)},
+                  CEILING: {BEGIN + n * HOUR: (19.0 + 3 * (n % 7), 18.0, 40.0) for n in range(48)}}
+        window = {OWN: {start + n * timedelta(minutes=15): (18.0, 18.0, 18.0) for n in range(8)},
+                  CEILING: {start + n * timedelta(minutes=15): (19.0 + n, 19.0 + n, 19.5 + n) for n in range(8)}}
+        result, learned = resolve(OWN, [Member(CEILING)], hourly, window, steps=steps, finest=finest)
+        self.assertFalse(learned[CEILING].follows)
+        self.assertTrue(all(resolution.used == (OWN,) and not resolution.lags and notes(resolution) == {CEILING: "watching"}
+                            for resolution in result.values()))
+        # Nor against a source that is itself stuck.
+        both = self.drifting({OWN: None, FINE: None}, steps=steps, finest=finest, hours=5)
+        self.assertTrue(all(not resolution.lags for resolution in both))
+
+    def test_a_lagging_source_is_kept_where_the_others_give_no_value_without_it(self):
+        steps, finest = self.FINELY
+        # The two others say the room moved, by their median, and then disagree with each other:
+        # without the stopped source there would be no reading, so it is formed as if the rule were not there.
+        result = self.drifting({OWN: None, FINE: 1.2, THIRD: 3.6}, steps=steps, finest=finest)
+        plain = form = result[-1]
+        self.assertEqual(plain.lags, ())
+        self.assertNotIn("lagging", notes(plain).values())
+        self.assertIsNotNone(form.value)
+        self.assertIn(OWN, [source for source in (*form.used, *notes(form))])
+        # Where the others agree, they form the value and the stopped source is left out.
+        result = self.drifting({OWN: None, FINE: 1.2, THIRD: 1.4}, steps=steps, finest=finest)
+        self.assertEqual((notes(result[-1]).get(OWN), result[-1].used), ("lagging", (FINE, THIRD)))
+        self.assertEqual(dict(result[-1].lags), {OWN: 1.15})
+
+    def test_a_source_whose_finest_step_is_not_known_is_held_to_three_hours(self):
+        # Before its reports have been read nothing says a source is coarse. Giving it a coarse
+        # source's time would let a stopped room sensor form the room's value meanwhile.
+        for finest in (None, {}, {OWN: 0.01}, {OWN: 0.01, COARSE: None}):
+            states = self.steady(finest, 26)
+            self.assertEqual(min(since for since, state in states.items() if state == "stuck"), timedelta(hours=3), finest)
+        own = Sensor()
+        own.frozen_from = WINDOW - timedelta(hours=30)
+        result, _, _ = resolved({OWN: own, COARSE: Sensor(offset=-0.4, step=1.0, heartbeat=60, resolution=0.0625, phase=7)}, [Member(COARSE)])
+        self.assertTrue(all(notes(resolution).get(OWN) == "stuck" and resolution.used == (COARSE,) for resolution in result.values()))
+
 
 def statistic(at, seconds, row):
     return {"start": at.timestamp(), "end": (at + timedelta(seconds=seconds)).timestamp(), "mean": row[0], "min": row[1], "max": row[2]}
@@ -289,7 +456,7 @@ class RoomThermometerGroupCaptureTests(unittest.IsolatedAsyncioTestCase):
         return recorder, await household.capture_heating_history(
             read_energy=household._statistics_changes, bindings=[binding()],
             device_statistics={"heater": "sensor.energy_a"}, room_air_probes=PROBES, outdoor_entity="sensor.outdoors",
-            start=WINDOW, end=END, room_groups={"room_a": members}, group_steps=STEPS, **arguments)
+            start=WINDOW, end=END, room_groups={"room_a": members}, **{"group_steps": STEPS, **arguments})
 
     async def test_a_room_without_further_thermometers_is_captured_exactly_as_before(self):
         sensors = {OWN: Sensor()}
@@ -321,7 +488,55 @@ class RoomThermometerGroupCaptureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status["sources"][OWN]["state"], "stuck")
         self.assertEqual(status["sources"][COARSE]["state"], "standing_in")
         self.assertEqual(status["sources"][COARSE]["step_c"], 1.0)
+        self.assertIsNone(status["sources"][COARSE]["finest_step_c"], "not measured yet")
         self.assertIsNone(status["reason"])
+
+    async def test_a_source_that_does_not_follow_the_room_is_captured_as_lagging_and_the_room_from_the_others(self):
+        # Half-degree steps and 120 hours before it would be stuck: stopped for a day and a half
+        # in a room that is heated by four degrees, it is left out by the room's movement.
+        coarse = Sensor(offset=-0.4, step=0.5, heartbeat=60, resolution=0.5, phase=7)
+        coarse.frozen_from = WINDOW - timedelta(hours=12)
+        sensors = {OWN: Sensor(), COARSE: coarse}
+        steps, finest = {OWN: 0.05, COARSE: 0.5}, {OWN: 0.01, COARSE: 0.5}
+        _, result = await self.capture(sensors, [Member(COARSE, BEGIN)], group_steps=steps, group_finest=finest)
+        plain = await capture(recorded({OWN: Sensor()}), start=WINDOW, end=END)
+        rows = lambda captured: {row["start"]: row["room_temperature_c"] for row in captured.observations if row["room_key"] == "room_a"}
+        resolutions, _ = resolve(OWN, [Member(COARSE, BEGIN)], {entity: sensor.rows(BEGIN, WINDOW, 3600) for entity, sensor in sensors.items()},
+            {entity: sensor.rows(WINDOW, END, 3600) for entity, sensor in sensors.items()}, steps=steps, finest=finest)
+        behind = {at.isoformat(): resolution for at, resolution in resolutions.items() if resolution.lags}
+        self.assertGreater(len(behind), 3)
+        # Those hours carry the room's own sensor alone, exactly as a room without the stopped source.
+        for start, resolution in behind.items():
+            self.assertEqual(resolution.used, (OWN,))
+            self.assertGreater(dict(resolution.lags)[COARSE], lag_limit(0.5, 0.5))
+            self.assertAlmostEqual(rows(result)[start], rows(plain)[start], places=3)
+        self.assertTrue(all(notes(resolution).get(COARSE) != "stuck" for resolution in resolutions.values()))
+        quarters, _ = resolve(OWN, [Member(COARSE, BEGIN)], {entity: sensor.rows(BEGIN, WINDOW, 3600) for entity, sensor in sensors.items()},
+            {entity: sensor.rows(WINDOW, END, 900) for entity, sensor in sensors.items()}, steps=steps, finest=finest)
+        latest = quarters[max(quarters)]
+        status = result.room_groups["room_a"]["sources"][COARSE]
+        self.assertEqual(status["state"], notes(latest).get(COARSE, "ready"))
+        self.assertEqual(status.get("room_moved_c"), dict(latest.lags).get(COARSE))
+        # What the room's settings are given for an interval in which it lagged.
+        at, lagged = next((at, resolution) for at, resolution in quarters.items() if resolution.lags)
+        shown = _group_status(OWN, [Member(COARSE, BEGIN)], lagged, {}, steps, finest, at)["sources"]
+        self.assertEqual((shown[COARSE]["state"], shown[COARSE]["room_moved_c"]), ("lagging", dict(lagged.lags)[COARSE]))
+        self.assertEqual((shown[OWN]["state"], "room_moved_c" in shown[OWN]), ("measuring", False))
+
+    async def test_a_coarse_source_that_holds_one_value_is_captured_as_healthy_until_its_own_time(self):
+        # A room that varies by about a degree a day, so a source in half-degree steps holds one value for hours.
+        quiet = lambda minute: 20.0 + 0.6 * sin(2 * pi * minute / 1440)
+        coarse = Sensor(offset=-0.4, step=1.0, heartbeat=60, resolution=0.0625, phase=7, shape=quiet)
+        coarse.frozen_from = END - timedelta(hours=8)
+        sensors = {OWN: Sensor(shape=quiet), COARSE: coarse}
+        # With its finest step unknown it is stuck after three hours, as before.
+        _, result = await self.capture(sensors, [Member(COARSE, BEGIN)])
+        self.assertEqual(result.room_groups["room_a"]["sources"][COARSE]["state"], "stuck")
+        # Known to report in steps of half a degree, it has 120 hours, and the status says which step that was.
+        _, result = await self.capture(sensors, [Member(COARSE, BEGIN)], group_finest={OWN: 0.01, COARSE: 0.5})
+        status = result.room_groups["room_a"]["sources"]
+        self.assertEqual((status[COARSE]["state"], status[COARSE]["finest_step_c"]), ("ready", 0.5))
+        self.assertEqual((status[OWN]["state"], status[OWN]["finest_step_c"]), ("measuring", 0.01))
 
     async def test_intervals_in_which_two_sources_disagree_carry_no_room_temperature(self):
         own = Sensor()
@@ -510,7 +725,7 @@ class RoomThermometerGroupExchangeTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(starts["room_a"], since)
         self.assertGreaterEqual(starts["room_a"], since - timedelta(hours=2))
         self.assertGreaterEqual(starts["room_b"], later - timedelta(hours=3))
-        self.assertEqual(pending["rooms"]["room_a"]["group_rules"], 2)
+        self.assertEqual(pending["rooms"]["room_a"]["group_rules"], 3)
         self.assertEqual(pending["probe_evidence"].get("repair_windows", []), [])
         # Once: the next step goes on from there.
         pending, starts, cursor = await upload(later + timedelta(minutes=1), cursor)
@@ -563,6 +778,29 @@ class RoomThermometerGroupExchangeTests(unittest.IsolatedAsyncioTestCase):
         titles = [item["title"] for item in rig.household.attention_items]
         self.assertIn("Bedroom: its thermometers disagree", titles)
         self.assertTrue(any(title.endswith("temperature has stopped changing") for title in titles), titles)
+        # The warning says only what the rule tested: how long the source has shown one value.
+        stopped = lambda: next(item["detail"] for item in rig.household.attention_items if item["key"] == f"room_thermometer_stuck:{OWN}")
+        self.assertEqual(stopped(), "It has shown one value for more than 3 hours, longer than a thermometer normally goes "
+            "without a change, so its readings are left out until it reports a new temperature.")
+        status["sources"][OWN]["finest_step_c"] = 0.5
+        self.assertEqual(stopped(), "It has shown one value for more than 120 hours, longer than a thermometer that reports in steps of "
+            "0.5 °C normally goes without a change, so its readings are left out until it reports a new temperature.")
+        status["sources"][OWN]["finest_step_c"] = 0.06
+        self.assertIn("more than 14.4 hours, longer than a thermometer that reports in steps of 0.06 °C", stopped())
+        self.assertFalse(any("have moved" in item["detail"] for item in rig.household.attention_items))
+        del status["sources"][OWN]["finest_step_c"]
+        # A source that shows one value while the room moves on has a warning of its own.
+        status["sources"][COARSE] = {"state": "lagging", "step_c": 0.5, "finest_step_c": 0.5, "room_moved_c": 1.65}
+        behind = [item for item in rig.household.attention_items if item["key"] == f"room_thermometer_lagging:{COARSE}"]
+        self.assertEqual(len(behind), 1)
+        self.assertTrue(behind[0]["title"].endswith("temperature is not following the room"))
+        self.assertEqual(behind[0]["detail"], "By its other thermometers Bedroom has moved at least 1.65 °C since this one last changed, "
+            "more than the 1.5 °C a thermometer that reports in steps of 0.5 °C may miss, so its readings are left out while that lasts.")
+        status["sources"][COARSE] = {"state": "lagging", "step_c": None}
+        self.assertEqual(next(item["detail"] for item in rig.household.attention_items if item["key"] == f"room_thermometer_lagging:{COARSE}"),
+            "By its other thermometers Bedroom has moved further since this one last changed, more than the 1.5 °C this thermometer "
+            "may miss, so its readings are left out while that lasts.")
+        status["sources"][COARSE] = {"state": "ready", "step_c": 1.0}
         # A room that no longer has further thermometers raises nothing.
         rig.household.ports = replace(rig.household.ports, room_thermometer_groups=dict)
         rig.household.capture_heating_history = AsyncMock(return_value=SimpleNamespace(observations=[], probe_observations=[], diagnostics={}))
@@ -605,8 +843,10 @@ class RoomThermometerGroupAppCaptureTests(unittest.IsolatedAsyncioTestCase):
         async def upload(at):
             await copy(rig.household)._heating_history_upload(rig.options, devices, at, None, lineage=lineage)
             return rig.household.capture_heating_history.call_args.kwargs["group_steps"]
+        finest = lambda: rig.household.capture_heating_history.call_args.kwargs["group_finest"]
         # No capture reads a week of raw reports itself: the first has no steps, and asks for them.
         self.assertEqual(await upload(now), {})
+        self.assertEqual(finest(), {})
         rig.history.states.assert_not_awaited()
         self.assertEqual(rig.spawned.count("shs_room_thermometer_steps"), 1)
         # A minute later the measurement is still under way and is not asked for again.
@@ -617,6 +857,8 @@ class RoomThermometerGroupAppCaptureTests(unittest.IsolatedAsyncioTestCase):
         steps = await upload(now + timedelta(minutes=2))
         self.assertAlmostEqual(steps[COARSE], 1.0, delta=0.07)
         self.assertNotIn(OWN, steps, "a source with too few reports has no step")
+        # Its finest step comes from the same read.
+        self.assertEqual(finest(), {COARSE: 0.06})
         self.assertEqual(rig.spawned.count("shs_room_thermometer_steps"), 1, "measured today, so not again today")
         await upload(now + timedelta(days=1, minutes=5))
         self.assertEqual(rig.spawned.count("shs_room_thermometer_steps"), 2)
@@ -624,6 +866,7 @@ class RoomThermometerGroupAppCaptureTests(unittest.IsolatedAsyncioTestCase):
         rig.history.states = AsyncMock(side_effect=HouseholdReadError("synthetic failure"))
         await rig.household._measure_room_thermometer_steps([COARSE, OWN], now + timedelta(days=1, minutes=5))
         self.assertAlmostEqual((await upload(now + timedelta(days=1, minutes=10)))[COARSE], 1.0, delta=0.07)
+        self.assertEqual(finest(), {COARSE: 0.06})
         self.assertEqual(rig.spawned.count("shs_room_thermometer_steps"), 2)
         await upload(now + timedelta(days=1, minutes=21))
         self.assertEqual(rig.spawned.count("shs_room_thermometer_steps"), 3)
