@@ -111,7 +111,7 @@ async def configuration_payload(editor, *, refresh_roles):
             coordinator.client.base_url, editor.engine.backends.credentials().get(shs_const.CONF_HOME_ID),
         ),
         "configured_keys": list(editor.engine.configuration.options()),
-        "meter_inventory": [{"key": d["key"], "name": device_name(entity_names.get(d["key"]) or d["name"])} for d in requested],
+        "meter_inventory": [{"key": d["key"], "name": str(d.get("name") or "").strip() or device_name(entity_names.get(d["key"]) or d["key"])} for d in requested],
         "entry": {
             "entry_id": editor.engine.identity['entry_id'],
             "title": 'Smart Home Solutions',

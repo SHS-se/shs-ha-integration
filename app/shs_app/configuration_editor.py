@@ -23,11 +23,17 @@ class ConfigurationEditor:
         self.engine = engine
         self.catalog = None
         self.context = None
+        # From the last inventory: which device each Energy Dashboard meter is, the
+        # dashboard's own meters of each device and each device's name.
+        self.meter_assignments = None
+        self.dashboard_meters = {}
+        self.device_names = {}
 
     async def refresh_catalog(self):
         value = await self.engine.gateway.call('source',dict(operation='catalog',body={}))
         self.context = value['context']
         self.meter_areas = value['meter_areas']
+        self.meter_registry_ids = value.get('meter_registry_ids') or {}
         home = self.context['home']
         self.catalog = DiscoveryCatalog({key:CatalogState(row['entity_id'],row['state'],row['attributes'],
             datetime.fromisoformat(row['last_updated'])) for key,row in value['states'].items()},
@@ -37,10 +43,26 @@ class ConfigurationEditor:
         await self.refresh_catalog()
         meters = dashboard_meters(self.catalog.preferences)
         overrides = self.engine.configuration.options().get(c.OPT_DEVICE_CATEGORY_OVERRIDES, {})
-        devices = _energy_dashboard_inventory(self.catalog, self.catalog.preferences, overrides)
+        assign = getattr(self.engine, 'assign_meters', None)
+        if assign is not None:
+            # The gateway names the registry ID of each dashboard meter; an older one names those of configured entities.
+            registry_ids = {entity: identity for entity, identity in {**(self.context.get('entity_registry_ids') or {}),
+                **self.meter_registry_ids}.items() if entity in meters}
+            rows = await assign(list(meters), registry_ids, set(self.catalog.states))
+            self.meter_assignments = {entity: (key, meter) for entity, key, meter in rows}
+        devices = _energy_dashboard_inventory(self.catalog, self.catalog.preferences, overrides, self.meter_assignments)
+        dashboard = {key: entity for entity, (key, _meter) in (self.meter_assignments or {}).items()}
+        areas, shown = self.context.get('entity_areas') or {}, {}
         for device in devices:
-            device['meter_room'] = meter_room(meters[device['key']], self.meter_areas,
+            entity = dashboard.get(device['key'], device['key'])
+            meter = (self.meter_assignments or {}).get(entity, (None, entity))[1] or entity
+            # The room is read from the entity the meter is today, also while the dashboard lists its old name.
+            current = tuple(meter if item == entity else item for item in meters[entity])
+            device['meter_room'] = meter_room(current, {**self.meter_areas, **({meter: areas[meter]} if meter in areas else {})},
                                              self.context['area_names'])
+            shown[device['key']] = (entity, list(current), list(meters[entity]))
+        self.dashboard_meters = shown
+        self.device_names = {device['key']: device['name'] for device in devices}
         return devices
 
     async def import_device_setups(self):
@@ -152,8 +174,11 @@ class ConfigurationEditor:
         if operation == 'get':
             return await self.view(refresh_roles=body.get('refresh_roles',False))
         if operation == 'device_room':
+            # Home Assistant knows the device by the meter its dashboard lists, not by the device's key.
+            entity, shown, listed = self.dashboard_meters.get(body['device_key'], (body['device_key'], None, None))
             await self.engine.gateway.call('source', dict(operation=operation,
-                body={key: body[key] for key in ('device_key', 'meters', 'area_id')}))
+                body={'device_key': entity, 'meters': listed if body['meters'] == shown else body['meters'],
+                      'area_id': body['area_id']}))
             self.publish_device_settings()
             return await self.view()
         if operation in ('pair_backend','select_backend'):
@@ -229,7 +254,7 @@ class ConfigurationEditor:
             return await self._save_device(body)
         await self.refresh_catalog()
         if operation == 'discover':
-            return discover_configuration(self.catalog,self.engine.configuration.options())
+            return discover_configuration(self.catalog,self.engine.configuration.options(),meters=self.meter_assignments)
         if operation == 'replan':
             if self.resolved_options().get(c.OPT_PLANNING_MODE) == c.PLANNING_MODE_DISABLED:
                 raise ValueError('Planning is turned off for this home')

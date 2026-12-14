@@ -204,6 +204,24 @@ class HouseholdTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(error.exception.fix['fields']), 4)
         rig.history.statistics.assert_not_awaited()
 
+    async def test_the_app_does_not_depend_on_the_website_naming_a_devices_meter(self):
+        """Synthetic device. User requirement, 15 December 2026: the website does not need the meter's entity ID."""
+        rig = Rig()
+        h = rig.household
+        key = 'sensor.synthetic_heater_energy'
+        device = {'key': key, 'statistic_id': key, 'name': 'Office heater', 'category': 'heating',
+                  'active_power_w': None, 'profile_sample_count': 0, 'inference': {}}
+        choice = {'key': key, 'name': 'Office heater', 'category': 'heating', 'load_type': 'duty_cycle',
+                  'planning_role': 'base_load', 'planning_choice_at': None, 'control_type': None}
+        home = {'battery': {'included': False}}
+        for echoed in (choice, {**choice, 'statistic_id': 'sensor.synthetic_some_other_label'}):
+            stored = {}
+            await h._record_device_exchange(stored, [device], {'device_configuration': [echoed], 'home_configuration': home})
+            self.assertEqual(stored['optimisation_device_configuration'][key]['statistic_id'], key)
+            self.assertEqual(stored['optimisation_device_configuration'][key]['name'], 'Office heater')
+        await h._store.async_save(stored)
+        self.assertEqual(await h.async_known_device_keys(), {key})
+
     async def test_admission_is_awaited_before_configuration_becomes_acknowledged(self):
         rig = Rig(options={'device_modes': {'$battery': 'controlling'},
                            'mode_admissions': {'$battery': 'obsolete'}})

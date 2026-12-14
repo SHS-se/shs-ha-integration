@@ -5,10 +5,11 @@ ID for it, so the app remembers the ID of every entity its settings name and,
 when a name disappears, asks Home Assistant which entity now has that ID. The
 settings are then rewritten with the new name wherever the old one appears.
 
-The meter that identifies an Energy Dashboard device is the exception: it is
-the device's key in the settings, in what SHS has recorded about controlling it
-and on the website. Renaming it gives the device a new identity, so it is not
-rewritten here; the app shows a warning naming the device instead.
+The meter of an Energy Dashboard device is the exception. The name it had when
+SHS first saw the device is the device's key in the settings, in what SHS has
+recorded about controlling it and on the website, so it is never rewritten.
+The device keeps its key, and the ``device_meters`` setting records which
+entity its meter is now (device_meters).
 """
 import re
 
@@ -16,7 +17,7 @@ _ENTITY = re.compile(r"[a-z_][a-z0-9_]*\.[a-z0-9_]+")
 
 # Settings keyed by device. Their keys are devices, not entities a setting reads.
 DEVICE_KEYED = ("device_control_mappings", "device_modes", "planning_admissions",
-                "device_category_overrides", "device_setups")
+                "device_category_overrides", "device_setups", "device_meters")
 
 
 def device_keys(options) -> set:

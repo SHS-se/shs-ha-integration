@@ -65,7 +65,7 @@ def project_entities(engine,devices):
                 pass
         values[key] = dict(value=reading, available=reading is not None,
             attributes={'power_source': source if isinstance(source, str) else None,
-                        'energy_source': device['statistic_id']})
+                        'energy_source': device.get('meter_entity_id') or device['statistic_id']})
     return dict(schema=1,sensors=catalogue,values=values,modes=project_modes(context,devices))
 
 

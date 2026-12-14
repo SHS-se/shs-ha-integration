@@ -38,6 +38,7 @@ PURE_MODULES = (
     "shs_core.battery_commands", "shs_core.operating_modes", "shs_core.verification",
     "shs_core.home_runtime", "shs_core.home_runtime_checkpoint", "shs_core.energy_ledger", "shs_core.runtime_json",
     "shs_core.entity_renames",
+    "shs_core.device_meters",
     "shs_core.room_humidity",
     "shs_core.battery_supply", "shs_core.battery_mode", "shs_core.home_host", "shs_core.battery_native_adapter",
     "shs_core.controller", "shs_core.battery_live", "shs_core.battery_writer", "shs_core.battery_runtime", "shs_core.battery_conversion",

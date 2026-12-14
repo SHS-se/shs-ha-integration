@@ -482,7 +482,12 @@ class HomeAssistantSource:
                 states[state.entity_id] = dict(entity_id=state.entity_id,state=state.state,
                     attributes=selected,last_updated=state.last_updated.isoformat())
             return wire(dict(context=self.context(),states=states,
-                preferences=preferences, meter_areas={
+                preferences=preferences,
+                # Home Assistant's permanent ID of each device's energy meter, so a
+                # device keeps its identity when the meter is renamed.
+                meter_registry_ids={entity: identity for entity in meters
+                    if (entry := registry.async_get(entity)) is not None and (identity := getattr(entry, 'id', None))},
+                meter_areas={
                     entity: entity_area_id(self.hass, entity)
                     for entity in {entity for pair in meters.values() for entity in pair}
                     if registry.async_get(entity) is not None

@@ -135,8 +135,9 @@ def complete_device_views(devices, options, choices, status, plan, controllers, 
     from .grid_capacity import house_meter_errors
     devices = deepcopy(devices)
     for device in devices:
+        # The inventory names a device as the Energy Dashboard does; the meter's own name is only a fallback.
         key = device.get("statistic_id") or device["key"]
-        device["name"] = device_name(entity_names.get(key) or device.get("name") or key)
+        device["name"] = str(device.get("name") or "").strip() or device_name(entity_names.get(key) or key)
         device["room_name"] = area_names.get(device.get("mapping", {}).get("room_area_id")) or device.get("mapping_summary", {}).get("room_name") or "No room"
     owners = system_device_keys(devices)
     members = system_member_keys(devices)

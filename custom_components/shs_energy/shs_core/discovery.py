@@ -191,28 +191,46 @@ def meter_room(meters, areas, names):
 
 
 def _energy_dashboard_inventory(
-    catalog: DiscoveryCatalog, preferences: dict[str, Any], category_overrides: dict[str, str]
+    catalog: DiscoveryCatalog, preferences: dict[str, Any], category_overrides: dict[str, str],
+    meters: dict[str, tuple[str, str | None]] | None = None,
 ) -> list[dict[str, Any]]:
+    """The Energy Dashboard's devices, each under its permanent key.
+
+    ``meters`` says which device each dashboard meter is and which entity that
+    meter is today: ``{dashboard ID: (device key, entity or None)}``
+    (device_meters). A dashboard meter it does not name is not listed yet;
+    without it every meter is its own device, as before devices had a key of
+    their own. The key is also the name SHS and the website know the meter by,
+    so it is sent as the statistic ID and never changes with the entity's name.
+    """
     inventory: list[dict[str, Any]] = []
     seen: set[str] = set()
     for device in preferences.get("device_consumption", []):
-        statistic_id = str(device.get("stat_consumption") or "").strip()
-        if not statistic_id or statistic_id in seen:
+        dashboard_id = str(device.get("stat_consumption") or "").strip()
+        if not dashboard_id or (meters is not None and dashboard_id not in meters):
+            continue
+        statistic_id, entity = meters[dashboard_id] if meters is not None else (dashboard_id, dashboard_id)
+        if statistic_id in seen:
             continue
         seen.add(statistic_id)
-        state = catalog.states.get(statistic_id)
+        entity = entity or dashboard_id
+        state = catalog.states.get(entity)
         configured_name = str(device.get("name") or "").strip()
         state_name = (
             str(state.attributes.get("friendly_name") or "").strip()
             if state is not None else ""
         )
-        # The registry/state name is live Home Assistant metadata. Energy
-        # Dashboard preferences may retain an older copied label after a user
-        # rename, so the live friendly name takes precedence on every sync.
+        # User requirement, 15 December 2026: a device is named as it is written
+        # in the Energy Dashboard, and a change there changes its name everywhere.
+        # A dashboard entry with no name of its own is shown by the dashboard
+        # under its meter's name, which SHS shortens as it always has.
         from .presentation import device_name
-        name = device_name(state_name or configured_name or statistic_id)
+        name = configured_name or device_name(state_name or entity)
+        # What a device is suggested to be is still read from its meter, as
+        # before: the name shown changed source, the suggestions did not.
         evidence_text = " ".join(
-            value for value in (name, statistic_id, _state_text(state) if state else "")
+            value for value in (device_name(state_name or configured_name or entity), entity,
+                                _state_text(state) if state else "")
             if value
         )
         category = category_overrides.get(statistic_id) or _category_for_device(evidence_text)
@@ -344,7 +362,7 @@ def suggest_device_control_mapping(
 
 
 def discover_configuration(
-    catalog: DiscoveryCatalog, existing: dict[str, Any]
+    catalog: DiscoveryCatalog, existing: dict[str, Any], *, meters=None,
 ) -> dict[str, Any]:
     """Return a reviewable proposal without deciding what is deferrable."""
     options = resolve_configuration(existing, catalog.latitude, catalog.longitude)
@@ -422,7 +440,7 @@ def discover_configuration(
                 mapped.setdefault("battery_discharge", []).append(value)
 
     device_categories: dict[str, list[str]] = {}
-    for device in _energy_dashboard_inventory(catalog, preferences, options.get(OPT_DEVICE_CATEGORY_OVERRIDES, {})):
+    for device in _energy_dashboard_inventory(catalog, preferences, options.get(OPT_DEVICE_CATEGORY_OVERRIDES, {}), meters):
         device_categories.setdefault(device["category"], []).append(
             device["statistic_id"]
         )

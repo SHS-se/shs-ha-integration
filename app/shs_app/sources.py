@@ -29,6 +29,31 @@ class ObservationMirror:
         self.changes = {}
         self.durable_rows = self.rows
         self.row_receipts = {}
+        # ``{device key: entity}`` for each device whose meter no longer has the
+        # key as its name (shs_core.device_meters). The app names a meter by its
+        # device's key; the rows and the context keep Home Assistant's names.
+        self.meters = dict
+        self._view = None
+
+    def view(self):
+        """The context in which a device's key also names the entity its meter is today."""
+        context, meters = self.context, self.meters()
+        if not context or not meters:
+            return context
+        cached = self._view
+        if cached is not None and cached[0] is context and cached[1] == meters:
+            return cached[2]
+        present = set(context.get('entity_ids') or ())
+        extra = {key: entity for key, entity in meters.items() if key not in present and entity in present}
+        view = context
+        if extra:
+            view = dict(context, entity_ids=[*context['entity_ids'], *sorted(extra)])
+            for field in ('entity_names', 'entity_areas', 'entity_registry_ids', 'platforms'):
+                source = context.get(field)
+                if isinstance(source, dict):
+                    view[field] = {**source, **{key: source[entity] for key, entity in extra.items() if entity in source}}
+        self._view = (context, dict(meters), view)
+        return view
 
     def install_context(self, context):
         self.context = deepcopy(context)
@@ -41,16 +66,17 @@ class ObservationMirror:
         return deepcopy(self.context['options'])
 
     def report(self, entity):
-        return self.rows.get(entity)
+        return self.rows.get(self.meters().get(entity, entity))
 
     def read(self, entity):
-        row = self.rows.get(entity)
+        row = self.rows.get(self.meters().get(entity, entity))
         if row is None or row['state'] is None:
             return None
         return Observation(row['state'], row['attributes'], timestamp(row['last_updated']),
                            timestamp(row['last_reported']), timestamp(row['last_changed']))
 
     def subscribe(self, entity, notify):
+        entity = self.meters().get(entity, entity)
         self.listeners.setdefault(entity, set()).add(notify)
         return lambda:self.listeners.get(entity, set()).discard(notify)
 
@@ -130,9 +156,29 @@ class ObservationMirror:
 
 
 class RemoteHistory:
-    def __init__(self, gateway):
+    def __init__(self, gateway, meters=dict):
         self.gateway = gateway
         self.profiler = gateway.profiler
+        # ``{device key: entity}``, as on the mirror: the recorder is asked for the
+        # entity a meter is today and answers under the name it was asked for.
+        self.meters = meters
+
+    def _named(self, entities):
+        """Home Assistant's names for ``entities``, and the names each one was asked for under."""
+        meters, asked = self.meters(), {}
+        for entity in entities:
+            asked.setdefault(meters.get(entity, entity), []).append(entity)
+        return asked
+
+    @staticmethod
+    def _answered(rows, asked):
+        if not isinstance(rows, dict):
+            return rows
+        result = {}
+        for entity, value in rows.items():
+            for name in asked.get(entity, (entity,)):
+                result[name] = value
+        return result
 
     async def source(self, operation, body):
         name = {'statistics':'ha_statistics','states':'ha_states','forecast':'ha_forecast'}.get(operation,'ha_metadata')
@@ -143,15 +189,18 @@ class RemoteHistory:
         return await self.source('vehicle_readiness', {})
 
     async def statistics(self, start, end, entities, period, units, kinds):
-        return await self.source('statistics', dict(start=start.isoformat(), end=end.isoformat(),
-            entities=sorted(entities), period=period, units=units, kinds=sorted(kinds)))
+        asked = self._named(entities)
+        return self._answered(await self.source('statistics', dict(start=start.isoformat(), end=end.isoformat(),
+            entities=sorted(asked), period=period, units=units, kinds=sorted(kinds))), asked)
 
     async def probe_sources(self, entities):
         return await self.source('probe_sources', {'entities':sorted(entities)})
 
     async def states(self, start, end, entities, *, with_attributes):
-        rows = await self.source('states', dict(start=start.isoformat(), end=end.isoformat(),
-            entities=entities, with_attributes=with_attributes))
+        asked = self._named(entities)
+        rows = self._answered(await self.source('states', dict(start=start.isoformat(), end=end.isoformat(),
+            entities=entities if all(names == [entity] for entity, names in asked.items()) else sorted(asked),
+            with_attributes=with_attributes)), asked)
         return {entity:[(timestamp(at), value, attributes) for at,value,attributes in values] for entity,values in rows.items()}
 
     async def hourly_forecast(self, entity):

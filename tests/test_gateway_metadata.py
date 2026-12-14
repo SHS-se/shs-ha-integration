@@ -130,6 +130,25 @@ class MetadataTests(unittest.IsolatedAsyncioTestCase):
         self.rows['switch.old_heater']['state'] = 'off'
         self.assertNotIn('switch.old_heater', self.source.control_notices([])['device:heater'])
 
+    async def test_the_catalog_names_the_permanent_id_of_each_energy_dashboard_meter(self):
+        """Synthetic entities. The app keeps a device's identity by this ID when its meter is renamed."""
+        energy, power, gone = 'sensor.synthetic_heater_energy', 'sensor.synthetic_heater_power', 'sensor.synthetic_gone_energy'
+        entries = {energy: SimpleNamespace(entity_id=energy, area_id=None, id='registry-heater', platform='synthetic'),
+                   power: SimpleNamespace(entity_id=power, area_id=None, id='registry-power', platform='synthetic')}
+        preferences = {'device_consumption': [{'stat_consumption': energy, 'stat_rate': power, 'name': 'Heater'},
+                                              {'stat_consumption': gone}]}
+        source_globals = self.source.request.__globals__
+        registry = source_globals['er'].async_get(self.hass)
+        registry.async_get = entries.get
+        source_globals.update(async_get_manager=AsyncMock(return_value=SimpleNamespace(data=preferences)),
+                              dashboard_meters=dashboard_meters)
+        self.hass.states.async_all = lambda: []
+        with patch.object(self.source, 'context', return_value={}), \
+                patch.dict(source_globals, entity_area_id=lambda _hass, _entity: None):
+            catalog = await self.source.request('catalog', {})
+        self.assertEqual(catalog['meter_registry_ids'], {energy: 'registry-heater'})
+        self.assertEqual(catalog['preferences']['device_consumption'][0]['name'], 'Heater')
+
     async def test_device_room_updates_the_exact_energy_dashboard_pair(self):
         energy, power = 'sensor.boiler_energy', 'sensor.boiler_power'
         separate = 'sensor.other_power'

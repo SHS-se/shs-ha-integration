@@ -45,7 +45,8 @@ from .upgrades import open_runtime_schema
 from .configuration import Configuration
 from .room_thermometers import RoomThermometers, room_probes
 from .entity_identities import EntityIdentities
-from shs_core import entity_renames
+from .device_identities import DeviceIdentities
+from shs_core import device_meters, entity_renames
 from .backends import Backends, BackendChanged, BackendSetupError, URLS
 from shs_core.operating_modes import transfer_admissions
 from shs_core.api_contract import validate_server_contract
@@ -136,6 +137,7 @@ class AppEngine:
         self.configuration = None
         self.room_thermometers = None
         self.entity_identities = None
+        self.device_identities = None
         # The context and lost entities last asked about, so a deleted entity is asked about once per context.
         self.rename_checked = None
         self.editor = ConfigurationEditor(self)
@@ -216,7 +218,8 @@ class AppEngine:
         await self.gateway.connect()
         snapshot = await self.gateway.snapshot()
         self.mirror.install_snapshot(snapshot)
-        history = RemoteHistory(self.gateway)
+        self.mirror.meters = self.meter_aliases
+        history = RemoteHistory(self.gateway, self.meter_aliases)
 
         async def install_configuration(body):
             previous = self.configuration.options().get('device_modes', {})
@@ -238,12 +241,15 @@ class AppEngine:
         self.entity_identities = EntityIdentities(RecordStore(self.root/'entity_identities.json'))
         self.record_stores.append(self.entity_identities.store)
         await self.entity_identities.load()
+        self.device_identities = DeviceIdentities(RecordStore(self.root/'device_identities.json'))
+        self.record_stores.append(self.device_identities.store)
+        await self.device_identities.load()
         self.backends = Backends(self.root, self.identity)
         await self.backends.load(self.configuration.credentials())
         self.environment = self.backends.controlling
         ports = HouseholdPorts(self.mirror.home,self.configuration.options,self.configuration.admit,self.mirror.read,
-            lambda:set(self.mirror.context['entity_ids']),lambda:self.mirror.context['entity_names'],
-            lambda:self.mirror.context['area_names'],lambda:self.mirror.context['entity_areas'],
+            lambda:set(self.mirror.view()['entity_ids']),lambda:self.mirror.view()['entity_names'],
+            lambda:self.mirror.context['area_names'],lambda:self.mirror.view()['entity_areas'],
             self.editor.inventory,self.mirror.report,history,
             lambda:datetime.now(timezone.utc),lambda:not self.started,self.repair,self.wake_projection.set,self.spawn,
             lambda mappings:history.source("planning_power_bounds", {"mappings":mappings}),
@@ -524,11 +530,17 @@ class AppEngine:
         except ConfigurationPending:
             self.scheduler.request('configuration_update')
 
+    def meter_aliases(self):
+        """``{device key: entity}`` for each device whose meter no longer has the key as its name."""
+        data = self.configuration.data if self.configuration is not None else None
+        meters = data['applied_options'].get(device_meters.OPTION) if data else None
+        return meters if isinstance(meters, dict) else {}
+
     async def follow_entity_renames(self):
         """Rewrite the settings for entities renamed in Home Assistant. Never stops a projection.
 
-        A device's meter is its key in the settings and on the website, so its
-        rename is not followed; a notice names the device instead.
+        A device's meter is the exception: the device keeps its key, and the
+        settings record which entity the meter is now (shs_core.device_meters).
         """
         if self.entity_identities is None or self.configuration is None or not self.mirror.context:
             return
@@ -537,46 +549,99 @@ class AppEngine:
             context = self.mirror.context
             options = self.configuration.options()
             configured = configured_entity_ids(options)
+            present = context.get('entity_ids') or ()
             known = await self.entity_identities.remember(configured, context.get('entity_registry_ids') or {})
-            lost = entity_renames.lost(known, configured, context.get('entity_ids') or ())
-            checked = (tuple(sorted(lost.items())), id(context))
-            if not lost or checked == self.rename_checked:
-                if not lost:
-                    self.note_renamed_meters({}, {})
+            devices = self.device_identities.devices if self.device_identities is not None else {}
+            keys = entity_renames.device_keys(options) | set(devices)
+            # A device's key is not an entity to rename: its meter is followed below.
+            lost = {entity: identity for entity, identity in entity_renames.lost(known, configured, present).items()
+                    if entity not in keys}
+            meters = device_meters.aliases(options)
+            lost_meters = device_meters.lost(keys, meters, devices, known, present)
+            checked = (tuple(sorted(lost.items())), tuple(sorted(lost_meters.items())), id(context))
+            if not lost and not lost_meters:
+                self.note_deleted_meters(())
+                return
+            if checked == self.rename_checked:
                 return
             current = await self.gateway.call('source', {'operation': 'entity_names',
-                                                         'body': {'registry_ids': sorted(set(lost.values()))}})
+                'body': {'registry_ids': sorted({*lost.values(), *lost_meters.values()})}})
             self.rename_checked = checked
-            keys = entity_renames.device_keys(options)
             names = entity_renames.renames(lost, current)
-            self.note_renamed_meters({old: new for old, new in names.items() if old in keys}, context.get('entity_names') or {})
-            names = {old: new for old, new in names.items() if old not in keys}
-            if names:
-                rewritten = entity_renames.renamed(options, names)
-                if rewritten != options:
-                    await self.configuration.commit(self.configuration.revision, rewritten, uuid4().hex)
-                    logging.getLogger(__name__).info('Settings follow entities renamed in Home Assistant: %s', names)
+            followed, deleted = device_meters.followed(meters, lost_meters, current)
+            rewritten = device_meters.with_aliases(entity_renames.renamed(options, names), followed)
+            self.note_deleted_meters(deleted)
+            if rewritten != options:
+                await self.configuration.commit(self.configuration.revision, rewritten, uuid4().hex)
+                logging.getLogger(__name__).info('Settings follow entities renamed in Home Assistant: %s; device meters: %s',
+                                                 names, {key: followed.get(key, key) for key in lost_meters if key not in deleted})
         except Exception as error:
             # An older gateway does not offer the lookup; the entity then reads as missing, as before.
             self.rename_checked = checked
             logging.getLogger(__name__).warning('Renamed entities could not be followed: %s', error)
 
-    def note_renamed_meters(self, meters, entity_names):
-        """A notice for each device whose meter Home Assistant renamed."""
+    async def assign_meters(self, dashboard_ids, registry_ids, present):
+        """Which device each Energy Dashboard meter is: ``[(dashboard ID, device key, entity or None)]``.
+
+        A meter seen for the first time and a meter under a new name are recorded
+        before the answer, so a device is only named once its readings can be
+        found. Never raises: what cannot be recorded now is recorded next time.
+        """
+        identities = self.device_identities
+        if identities is None or self.configuration is None:
+            return [(entity, entity, entity) for entity in dict.fromkeys(dashboard_ids)]
+        options = self.configuration.options()
+        meters = device_meters.aliases(options)
+        known = self.entity_identities.current() if self.entity_identities is not None else {}
+        present = set(present or ())
+        current = {}
+        by_meter = {entity: key for key, entity in meters.items()}
+        asked = sorted({identity for entity in dashboard_ids if entity not in present and entity not in (registry_ids or {})
+                        and (identity := identities.devices.get(identities.listed.get(entity) or by_meter.get(entity, entity))
+                             or known.get(entity))})
+        try:
+            if asked:
+                current = await self.gateway.call('source', {'operation': 'entity_names', 'body': {'registry_ids': asked}})
+            website = set()
+            for household in self.households.values():
+                website |= await household.async_known_device_keys()
+            rows, after, record, listed = device_meters.assigned(dashboard_ids, meters=meters, record=identities.devices,
+                adopted=identities.adopted, registry_ids=registry_ids, current=current, listed=identities.listed,
+                last_seen=known, present=present, settings_keys=entity_renames.device_keys(options) | website)
+            if rows or identities.adopted:
+                await identities.remember(record, listed)
+            if after != meters:
+                await self.configuration.admit(options, device_meters.with_aliases(options, after))
+        except Exception as error:
+            logging.getLogger(__name__).warning('Device meters could not be recorded: %s', error)
+            rows = [(entity, key, meter) for entity, key, meter in
+                    device_meters.assigned(dashboard_ids, meters=meters, record=identities.devices, adopted=True,
+                        registry_ids=registry_ids, current=current, listed=identities.listed, last_seen=known,
+                        present=present, settings_keys=set(dashboard_ids))[0]]
+        applied = self.meter_aliases()
+        return [(entity, key, meter) for entity, key, meter in rows
+                if meter is None or meter == key or applied.get(key) == meter]
+
+    def note_deleted_meters(self, deleted):
+        """A warning for each device whose energy meter was deleted from Home Assistant."""
         changed = False
-        for key in [key for key in self.operation_errors if key.startswith('renamed_meter:')]:
-            if key.removeprefix('renamed_meter:') not in meters:
+        deleted = set(deleted)
+        for key in [key for key in self.operation_errors if key.startswith('deleted_meter:')]:
+            if key.removeprefix('deleted_meter:') not in deleted:
                 self.operation_errors.pop(key)
                 changed = True
-        for old, new in meters.items():
-            name = entity_names.get(new) or new
-            item = dict(key='app:renamed_meter:'+old, stage='configuration', severity='warning',
-                title=f'{name}: its energy meter was renamed',
-                detail=f'Home Assistant renamed {old} to {new}. The meter is this device\'s identity in SHS, so its settings were not moved to the new name.',
-                next_step=f'Rename {new} back to {old} in Home Assistant to keep the device as it was.',
-                fix={'kind': 'entity', 'entity_id': new})
-            if self.operation_errors.get('renamed_meter:'+old) != item:
-                self.operation_errors['renamed_meter:'+old] = item
+        names = getattr(self.editor, 'device_names', {})
+        for device in sorted(deleted):
+            name = names.get(device) or 'A device'
+            item = dict(key='app:deleted_meter:'+device, stage='configuration', severity='warning',
+                title=f'{name}: its energy meter is no longer in Home Assistant',
+                detail='The energy meter this device was read from was deleted from Home Assistant. SHS keeps the device, '
+                       'its settings and the last setting it sent, but has no electricity readings for it.',
+                next_step='Restore the meter in Home Assistant, or remove the device from the Energy Dashboard if it is gone. '
+                          'A different meter chosen there is a new device to SHS.',
+                fix={'kind': 'none'})
+            if self.operation_errors.get('deleted_meter:'+device) != item:
+                self.operation_errors['deleted_meter:'+device] = item
                 changed = True
         if changed:
             self.wake_projection.set()

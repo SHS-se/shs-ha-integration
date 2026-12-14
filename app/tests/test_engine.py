@@ -344,15 +344,20 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(engine.configuration.options(), expected)
         self.assertFalse(self.native_calls, 'Changing an observation never commands a heater')
 
-    async def test_settings_follow_any_entity_home_assistant_renamed_but_not_a_devices_meter(self):
-        """Synthetic entities. A rename is followed by Home Assistant's permanent ID, also after a restart."""
+    async def test_settings_follow_any_entity_home_assistant_renamed_and_a_device_keeps_its_key(self):
+        """Synthetic entities. A rename is followed by Home Assistant's permanent ID, also after a restart.
+
+        User requirement, 15 December 2026: a device keeps its identity when its
+        meter is renamed, and nobody is asked to rename it back.
+        """
         engine = self.engine()
         await engine.load()
         await engine.activate()
         outdoor, humidity, meter = 'sensor.synthetic_outdoor', 'sensor.synthetic_humidity', 'sensor.synthetic_heater_energy'
         options = {**engine.configuration.options(), 'outdoor_temperature_entity': outdoor,
                    'rooms': {'synthetic_room': {'humidity_entity_id': humidity}},
-                   'device_modes': {meter: 'monitoring'}}
+                   'device_modes': {meter: 'monitoring'}, 'excluded_device_readings': [meter],
+                   'entities_heating': [meter]}
         await engine.configuration.commit(engine.configuration.revision, options, 'synthetic-rename-setup')
         identities = {outdoor: 'registry-outdoor', humidity: 'registry-humidity', meter: 'registry-meter'}
         engine.mirror.context = {**engine.mirror.context, 'entity_ids': sorted(identities), 'entity_registry_ids': dict(identities),
@@ -361,12 +366,13 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(engine.entity_identities.current(), identities)
         asked = []
         request = self.service.source.request
+        names = {'registry-outdoor': 'sensor.synthetic_garden', 'registry-humidity': 'sensor.synthetic_bath_humidity',
+                 'registry-meter': 'sensor.synthetic_office_heater_energy'}
 
         async def renamed(operation, body):
             if operation == 'entity_names':
                 asked.append(body['registry_ids'])
-                return {'registry-outdoor': 'sensor.synthetic_garden', 'registry-humidity': 'sensor.synthetic_bath_humidity',
-                        'registry-meter': 'sensor.synthetic_office_heater_energy'}
+                return {identity: names[identity] for identity in body['registry_ids'] if identity in names}
             return await request(operation, body)
 
         self.service.source.request = renamed
@@ -375,28 +381,183 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         engine.entity_identities = EntityIdentities(engine.entity_identities.store)
         await engine.entity_identities.load()
         self.assertEqual(engine.entity_identities.current(), identities)
-        current = ['sensor.synthetic_garden', 'sensor.synthetic_bath_humidity', 'sensor.synthetic_office_heater_energy']
-        engine.mirror.context = {**engine.mirror.context, 'entity_ids': current,
-            'entity_registry_ids': dict(zip(current, ('registry-outdoor', 'registry-humidity', 'registry-meter'))),
-            'entity_names': {'sensor.synthetic_office_heater_energy': 'Office heater energy'}}
+
+        def home_assistant_has(*entities):
+            engine.mirror.context = {**engine.mirror.context, 'entity_ids': list(entities),
+                'entity_registry_ids': {entity: identity for identity, entity in names.items() if entity in entities},
+                'entity_names': {names.get('registry-meter', ''): 'Office heater energy'}}
+
+        new = names['registry-meter']
+        home_assistant_has(*names.values())
         await engine.follow_entity_renames()
         options = engine.configuration.options()
         self.assertEqual(options['outdoor_temperature_entity'], 'sensor.synthetic_garden')
         self.assertEqual(options['rooms'], {'synthetic_room': {'humidity_entity_id': 'sensor.synthetic_bath_humidity'}})
-        # A device's meter is its identity: kept, with a notice that names the device.
+        # The device keeps its key wherever the settings name it, and the settings say which entity its meter is now.
         self.assertEqual(options['device_modes'], {meter: 'monitoring'})
-        notice = engine.operation_errors['renamed_meter:'+meter]
-        self.assertIn('Office heater energy', notice['title'])
-        self.assertIn('sensor.synthetic_office_heater_energy', notice['detail'])
-        self.assertEqual(asked[0], ['registry-humidity', 'registry-meter', 'registry-outdoor'])
-        # The meter alone is left; it is not asked about again for the same context.
+        self.assertEqual(options['excluded_device_readings'], [meter])
+        self.assertEqual(options['entities_heating'], [meter])
+        self.assertEqual(options['device_meters'], {meter: new})
+        self.assertFalse([key for key in engine.operation_errors if 'meter' in key], 'A renamed meter needs no warning')
+        self.assertEqual(asked, [['registry-humidity', 'registry-meter', 'registry-outdoor']])
+        # The renamed entity is observed, and read under the device's key.
+        self.assertIn(new, engine.native_configuration(options)['_observed_entities'])
+        row = {'entity_id': new, 'state': '12.5', 'attributes': {'unit_of_measurement': 'kWh'},
+               'last_updated': '2026-12-15T10:00:00+00:00', 'last_reported': '2026-12-15T10:00:00+00:00',
+               'last_changed': '2026-12-15T10:00:00+00:00', 'kind': 'state_report', 'event_id': None}
+        engine.mirror.rows[new] = row
+        self.assertEqual(engine.mirror.read(meter).state, '12.5')
+        self.assertIs(engine.mirror.report(meter), row)
+        self.assertIn(meter, engine.mirror.view()['entity_ids'])
+        self.assertEqual(engine.mirror.view()['entity_names'][meter], 'Office heater energy')
+        self.assertNotIn(meter, engine.mirror.context['entity_ids'], 'Home Assistant\'s own context is left as it is')
+        # Nothing is asked again while nothing changed.
         await engine.follow_entity_renames()
         await engine.follow_entity_renames()
-        self.assertEqual(asked[1:], [['registry-meter']])
-        self.assertIn('renamed_meter:'+meter, engine.operation_errors)
-        self.assertEqual(engine.entity_identities.current(), {'sensor.synthetic_garden': 'registry-outdoor',
-            'sensor.synthetic_bath_humidity': 'registry-humidity', meter: 'registry-meter'})
+        self.assertEqual(len(asked), 1)
+        # A second rename, again while the app was stopped, moves the same device on.
+        engine.entity_identities = EntityIdentities(engine.entity_identities.store)
+        await engine.entity_identities.load()
+        names['registry-meter'] = 'sensor.synthetic_study_heater_energy'
+        home_assistant_has(*names.values())
+        await engine.follow_entity_renames()
+        self.assertEqual(engine.configuration.options()['device_meters'], {meter: 'sensor.synthetic_study_heater_energy'})
+        self.assertEqual(engine.configuration.options()['device_modes'], {meter: 'monitoring'})
+        # Renamed back to the name its key has: the setting is no longer needed.
+        names['registry-meter'] = meter
+        home_assistant_has(*names.values())
+        await engine.follow_entity_renames()
+        self.assertNotIn('device_meters', engine.configuration.options())
+        # Deleted from Home Assistant: the device and its settings stay, with one warning that names no entity or key.
+        del names['registry-meter']
+        home_assistant_has(*names.values())
+        engine.editor.device_names = {meter: 'Office heater'}
+        await engine.follow_entity_renames()
+        self.assertEqual(engine.configuration.options()['device_modes'], {meter: 'monitoring'})
+        notice = engine.operation_errors['deleted_meter:'+meter]
+        self.assertEqual(notice['severity'], 'warning')
+        self.assertIn('Office heater', notice['title'])
+        self.assertNotIn('sensor.', notice['title'] + notice['detail'] + notice['next_step'])
+        # The warning clears once the meter is back.
+        names['registry-meter'] = meter
+        home_assistant_has(*names.values())
+        await engine.follow_entity_renames()
+        self.assertNotIn('deleted_meter:'+meter, engine.operation_errors)
         self.assertFalse(self.native_calls, 'Following a rename never commands a device')
+
+    async def test_a_device_keeps_its_key_through_meter_renames_and_is_named_as_the_energy_dashboard_names_it(self):
+        """Synthetic entities. User requirement, 15 December 2026 (docs/entity-renames.md)."""
+        engine = self.engine()
+        await engine.load()
+        await engine.activate()
+        old, new, pump = 'sensor.synthetic_heater_energy', 'sensor.synthetic_office_heater_energy', 'sensor.synthetic_pump_energy'
+        world = {'states': {old: 'Synthetic heater Energy'}, 'registry': {old: 'registry-heater'},
+                 'rows': [{'stat_consumption': old, 'name': 'Office heater'}]}
+        request = self.service.source.request
+
+        async def home_assistant(operation, body):
+            if operation == 'catalog':
+                return dict(context={**self.context, 'area_names': {'synthetic_room': 'Synthetic room'},
+                        'entity_areas': {entity: 'synthetic_room' for entity in world['states']}},
+                    states={entity: {'entity_id': entity, 'state': '1', 'last_updated': datetime.now(timezone.utc).isoformat(),
+                        'attributes': {'friendly_name': name, 'unit_of_measurement': 'kWh', 'device_class': 'energy'}}
+                        for entity, name in world['states'].items()},
+                    preferences={'device_consumption': deepcopy(world['rows'])}, meter_areas={},
+                    meter_registry_ids={entity: identity for entity, identity in world['registry'].items()
+                                        if any(row['stat_consumption'] == entity for row in world['rows'])})
+            if operation == 'entity_names':
+                current = {identity: entity for entity, identity in world['registry'].items()}
+                return {identity: current[identity] for identity in body['registry_ids'] if identity in current}
+            return await request(operation, body)
+
+        self.service.source.request = home_assistant
+        options = {**engine.configuration.options(), 'device_modes': {old: 'monitoring'},
+                   'device_control_mappings': {old: {'control_type': 'switch_schedule'}}}
+        await engine.configuration.commit(engine.configuration.revision, options, 'synthetic-device-setup')
+
+        async def devices():
+            return {device['key']: device for device in await engine.editor.inventory()}
+
+        # A device known before keeps the key it had, and is named as the dashboard names it.
+        listed = await devices()
+        self.assertEqual(list(listed), [old])
+        self.assertEqual((listed[old]['statistic_id'], listed[old]['name']), (old, 'Office heater'))
+        self.assertNotIn('device_meters', engine.configuration.options())
+        self.assertEqual(engine.device_identities.current(), {old: 'registry-heater'})
+        # Renamed in the dashboard: the new name is the device's name. Without one, the dashboard shows the meter's name.
+        world['rows'][0]['name'] = 'Study heater'
+        self.assertEqual((await devices())[old]['name'], 'Study heater')
+        del world['rows'][0]['name']
+        self.assertEqual((await devices())[old]['name'], 'Synthetic heater')
+        world['rows'][0]['name'] = 'Study heater'
+        # The meter is renamed while the app is stopped, and the dashboard still lists its old name.
+        from shs_app.device_identities import DeviceIdentities
+        engine.device_identities = DeviceIdentities(engine.device_identities.store)
+        await engine.device_identities.load()
+        world['states'], world['registry'] = {new: 'Synthetic office heater Energy'}, {new: 'registry-heater'}
+        listed = await devices()
+        self.assertEqual(list(listed), [old], 'The same device, not a new one')
+        self.assertEqual((listed[old]['statistic_id'], listed[old]['name']), (old, 'Study heater'))
+        self.assertEqual(listed[old]['meter_room']['area_id'], 'synthetic_room')
+        after = engine.configuration.options()
+        self.assertEqual(after['device_meters'], {old: new})
+        self.assertEqual((after['device_modes'], after['device_control_mappings']),
+                         (options['device_modes'], options['device_control_mappings']))
+        self.assertIn(new, engine.native_configuration(after)['_observed_entities'])
+        # The dashboard is edited to the new name, or lists both: still the one device under its key.
+        for rows in ([{'stat_consumption': new, 'name': 'Study heater'}],
+                     [{'stat_consumption': old, 'name': 'Study heater'}, {'stat_consumption': new}]):
+            world['rows'] = rows
+            listed = await devices()
+            self.assertEqual(list(listed), [old])
+            self.assertEqual((listed[old]['statistic_id'], listed[old]['name']), (old, 'Study heater'))
+        self.assertEqual(engine.configuration.options()['device_meters'], {old: new})
+        # The room is saved against the meter the dashboard lists.
+        world['rows'] = [{'stat_consumption': new, 'name': 'Study heater'}]
+        await devices()
+        sent = []
+        async def room(operation, body):
+            if operation == 'device_room':
+                sent.append(body)
+                return {}
+            return await home_assistant(operation, body)
+        self.service.source.request = room
+        from unittest.mock import AsyncMock
+        with patch.object(engine.editor, 'view', AsyncMock(return_value={})), patch.object(engine.editor, 'publish_device_settings'):
+            await engine.editor.action('device_room', {'device_key': old, 'meters': [new], 'area_id': 'synthetic_room'})
+        self.assertEqual(sent, [{'device_key': new, 'meters': [new], 'area_id': 'synthetic_room'}])
+        self.service.source.request = home_assistant
+        # A device first seen now gets a key made from the meter's permanent ID, and is read from the start.
+        world['states'][pump], world['registry'][pump] = 'Synthetic pump Energy', 'Registry-PUMP'
+        world['rows'].append({'stat_consumption': pump, 'name': 'Pump'})
+        listed = await devices()
+        permanent = 'sensor.shs_meter_registry_pump'
+        self.assertEqual(list(listed), [old, permanent])
+        self.assertEqual((listed[permanent]['statistic_id'], listed[permanent]['name']), (permanent, 'Pump'))
+        self.assertEqual(engine.configuration.options()['device_meters'], {old: new, permanent: pump})
+        engine.mirror.rows[pump] = {'entity_id': pump, 'state': '3', 'attributes': {},
+            'last_updated': '2026-12-15T10:00:00+00:00', 'last_reported': '2026-12-15T10:00:00+00:00',
+            'last_changed': '2026-12-15T10:00:00+00:00', 'kind': 'state_report', 'event_id': None}
+        self.assertEqual(engine.mirror.read(permanent).state, '3')
+        # Another entity that later takes the first device's old name is another device.
+        world['states'][old], world['registry'][old] = 'Synthetic other Energy', 'registry-other'
+        world['rows'].append({'stat_consumption': old})
+        listed = await devices()
+        self.assertEqual(list(listed), [old, permanent, 'sensor.shs_meter_registry_other'])
+        self.assertEqual(listed[old]['name'], 'Study heater')
+        self.assertEqual(listed['sensor.shs_meter_registry_other']['name'], 'Synthetic other')
+        world['rows'].pop()
+        del world['states'][old], world['registry'][old]
+        # The pump's meter is renamed and then deleted: the device stays listed under its key, never retired by a name.
+        renamed = 'sensor.synthetic_circulation_pump_energy'
+        world['states'][renamed], world['registry'][renamed] = world['states'].pop(pump), world['registry'].pop(pump)
+        self.assertEqual(list(await devices()), [old, permanent])
+        self.assertEqual(engine.configuration.options()['device_meters'][permanent], renamed)
+        del world['states'][renamed], world['registry'][renamed]
+        listed = await devices()
+        self.assertEqual(list(listed), [old, permanent])
+        self.assertEqual(listed[permanent]['name'], 'Pump')
+        self.assertFalse(self.native_calls, 'Following a meter never commands a device')
 
     async def test_a_rename_lookup_the_gateway_does_not_offer_does_not_stop_the_projection(self):
         engine = self.engine()

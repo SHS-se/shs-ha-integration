@@ -716,6 +716,14 @@ class Household:
         if retry_error:
             self._pipeline_error('planning_retry', retry_error.get("detail") or retry_error["code"])
 
+    async def async_known_device_keys(self) -> set:
+        """The keys of the devices the website last acknowledged, read without a network request."""
+        try:
+            configuration = (await self._store.async_read()).get("optimisation_device_configuration")
+        except Exception:  # A store that cannot be read names no device; discovery then goes by the settings.
+            return set()
+        return set(configuration) if isinstance(configuration, dict) else set()
+
     async def async_battery_planned_devices(self):
         """Preserve website membership even when local control setup is invalid."""
         stored = await self._store.async_read()
@@ -1044,7 +1052,7 @@ class Household:
     ) -> None:
         """Raise or clear one of those two warnings from the shared list."""
         items = [
-            f"{device['name']} ({device['statistic_id']}) {device['reason']}"
+            f"{device['name']} {device['reason']}"
             for device in self.optimisation_degraded_devices
             if device.get("status", "quiet") == status
         ]
@@ -1412,10 +1420,12 @@ class Household:
         configurations = result.get("device_configuration")
         if not isinstance(configurations, list) or len(configurations) != len(devices):
             raise ShsApiError("website returned an incomplete device configuration")
+        # The website need not say which meter a device has: the app knows it by the device's key.
+        meters = {device["key"]: device.get("statistic_id") or device["key"] for device in devices}
         configuration = {
             value["key"]: {
                 "key": value["key"],
-                "statistic_id": value["statistic_id"],
+                "statistic_id": meters.get(value["key"], value["key"]),
                 "name": value["name"],
                 "category": value["category"],
                 "load_type": value["load_type"],

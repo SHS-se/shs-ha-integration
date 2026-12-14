@@ -6,6 +6,7 @@ from .configuration_fields import _control_fields
 from .discovery import suggest_device_control_mapping
 from .device_controls import apply_planner_support, mapping_report, is_room_thermal_control, device_planning_path, pool_mapping
 from .presentation import complete_device_views
+from .device_meters import aliases as device_meter_aliases
 
 def execution_device_views(catalog, context, explicit, choices, coordinator, *, include_suggestions=True):
     """Use exactly the Schedule tab's inventory, ownership and permission rules."""
@@ -18,6 +19,7 @@ def execution_device_views(catalog, context, explicit, choices, coordinator, *, 
     entity_names = context['entity_names']
     area_names = context['area_names']
     entity_area_ids = context['entity_areas']
+    meters = device_meter_aliases(options)
     devices = []
     for device in requested:
         setup = device.get("app_setup")
@@ -54,6 +56,8 @@ def execution_device_views(catalog, context, explicit, choices, coordinator, *, 
                 "key": device["key"],
                 "name": str(device.get("name") or device["key"]),
                 "statistic_id": device.get("statistic_id") or device["key"],
+                # The entity the device's meter is today, for the app to show; the key never changes with it.
+                "meter_entity_id": meters.get(device["key"], device.get("statistic_id") or device["key"]),
                 "category": device.get("category"),
                 "load_type": device.get("load_type"),
                 "planning_role": device.get("planning_role"),

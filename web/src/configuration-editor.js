@@ -1658,7 +1658,7 @@ class ShsEnergyConfigPanel extends HTMLElement {
         </fieldset>
         ${!planning && !retrying && !dirty && Object.keys(device.suggested_mapping || {}).some(k => k !== "control_type" && !this._present(mapping[k])) ? `<button class="text" data-action="use-suggestions" data-device-key="${this._escape(device.key)}">Review suggested setup</button>` : ""}
         ${selectors || mappingFields.length || systemFields.length ? `<div class="device-save-row"><span>${dirty ? "Unsaved changes" : "Saved"}</span><button class="secondary" data-action="cancel-device" data-section="${section}" data-device-key="${this._escape(device.key)}" ${dirty && !retrying && !this._saving && !this._savingDeviceKey ? "" : "disabled"}>Discard</button><button class="primary" data-action="save-device" data-section="${section}" data-device-key="${this._escape(device.key)}" ${dirty && !this._loading && !this._refreshing && !this._saving && !this._savingDeviceKey ? "" : "disabled"}>${retrying ? "Retry save" : "Save"}</button></div>` : `<p>Choose a control method in the device settings.</p>`}
-        ${!planning ? `<small class="muted">${this._escape(device.statistic_id || "Equipment settings")}</small>` : ""}
+        ${!planning ? `<small class="muted">${this._escape(device.meter_entity_id || device.statistic_id || "Equipment settings")}</small>` : ""}
       </div></details>`;
   }
 
@@ -1726,7 +1726,7 @@ class ShsEnergyConfigPanel extends HTMLElement {
 
   _renderDeviceReadings(device) {
     return `<div class="workspace-panel"><h3>Measurements</h3>
-      ${device.statistic_id ? `<p>Energy meter · ${this._escape(device.statistic_id)}</p>` : ""}
+      ${device.meter_entity_id || device.statistic_id ? `<p>Energy meter · ${this._escape(device.meter_entity_id || device.statistic_id)}</p>` : ""}
       ${device.readings?.length ? `<dl>${device.readings.map(reading =>
         `<div><dt>${this._escape(reading.name)}</dt><dd>${this._escape(reading.value)}</dd></div>`).join("")}</dl>` : "<p>No recent measurements reported.</p>"}</div>`;
   }

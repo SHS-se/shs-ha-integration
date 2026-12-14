@@ -231,10 +231,13 @@ class PresentationTests(unittest.TestCase):
         self.assertTrue(operational_status(self.plan, 'live', ['source offline'], self.now)['actionable'])
         self.assertEqual(operational_status(None, 'live', ['source'], self.now)['state'], 'not_configured')
 
-    def test_live_names_change_without_any_identity_or_mapping_changes(self):
+    def test_a_device_is_named_as_its_inventory_names_it_without_any_identity_or_mapping_changes(self):
+        """User requirement, 15 December 2026: the inventory carries the Energy Dashboard's name, and it is shown."""
         before = deepcopy(self.device)
         view = self.view()[0]
-        self.assertEqual(view['name'], 'Laundry floor')
+        self.assertEqual(view['name'], self.device['name'])
+        # Only a device the inventory gave no name falls back to its meter's name, shortened.
+        self.assertEqual(self.view([{**deepcopy(self.device), 'name': ''}])[0]['name'], 'Laundry floor')
         self.assertEqual(view['key'], self.device['key'])
         self.assertEqual(view['mapping'], self.device['mapping'])
         self.assertEqual(self.device, before)
