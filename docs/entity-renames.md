@@ -80,7 +80,7 @@ would have made a new device and retired the old one with its choices.
   recorded history to its new name, so the quarter in which the rename happened
   is read like any other.
 - A renamed meter raises no warning. A meter deleted from Home Assistant raises
-  one that names the device: SHS keeps the device, its settings and the last
+  one that names the device, while the Energy Dashboard still lists the device: SHS keeps the device, its settings and the last
   setting it sent ([control continuity](control-continuity.md)), and has no
   electricity readings for it. A different meter chosen in the dashboard has
   another registry ID and is a new device.

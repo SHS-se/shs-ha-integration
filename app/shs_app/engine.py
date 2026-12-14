@@ -138,6 +138,8 @@ class AppEngine:
         self.room_thermometers = None
         self.entity_identities = None
         self.device_identities = None
+        # Devices whose meter Home Assistant's registry no longer has, as last asked.
+        self.deleted_meters = set()
         # The context and lost entities last asked about, so a deleted entity is asked about once per context.
         self.rename_checked = None
         self.editor = ConfigurationEditor(self)
@@ -544,6 +546,12 @@ class AppEngine:
         """
         if self.entity_identities is None or self.configuration is None or not self.mirror.context:
             return
+        try:
+            await self._follow_entity_renames()
+        finally:
+            self.note_deleted_meters()
+
+    async def _follow_entity_renames(self):
         checked = None
         try:
             context = self.mirror.context
@@ -560,7 +568,7 @@ class AppEngine:
             lost_meters = device_meters.lost(keys, meters, devices, known, present)
             checked = (tuple(sorted(lost.items())), tuple(sorted(lost_meters.items())), id(context))
             if not lost and not lost_meters:
-                self.note_deleted_meters(())
+                self.deleted_meters = set()
                 return
             if checked == self.rename_checked:
                 return
@@ -570,7 +578,7 @@ class AppEngine:
             names = entity_renames.renames(lost, current)
             followed, deleted = device_meters.followed(meters, lost_meters, current)
             rewritten = device_meters.with_aliases(entity_renames.renamed(options, names), followed)
-            self.note_deleted_meters(deleted)
+            self.deleted_meters = deleted
             if rewritten != options:
                 await self.configuration.commit(self.configuration.revision, rewritten, uuid4().hex)
                 logging.getLogger(__name__).info('Settings follow entities renamed in Home Assistant: %s; device meters: %s',
@@ -622,15 +630,19 @@ class AppEngine:
         return [(entity, key, meter) for entity, key, meter in rows
                 if meter is None or meter == key or applied.get(key) == meter]
 
-    def note_deleted_meters(self, deleted):
-        """A warning for each device whose energy meter was deleted from Home Assistant."""
+    def note_deleted_meters(self):
+        """A warning for each Energy Dashboard device whose energy meter was deleted from Home Assistant.
+
+        Only a device the dashboard still lists is named: settings left behind
+        by a device that is gone from it are not a fault to report.
+        """
         changed = False
-        deleted = set(deleted)
+        names = getattr(self.editor, 'device_names', {})
+        deleted = self.deleted_meters & set(names)
         for key in [key for key in self.operation_errors if key.startswith('deleted_meter:')]:
             if key.removeprefix('deleted_meter:') not in deleted:
                 self.operation_errors.pop(key)
                 changed = True
-        names = getattr(self.editor, 'device_names', {})
         for device in sorted(deleted):
             name = names.get(device) or 'A device'
             item = dict(key='app:deleted_meter:'+device, stage='configuration', severity='warning',

@@ -431,9 +431,13 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         # Deleted from Home Assistant: the device and its settings stay, with one warning that names no entity or key.
         del names['registry-meter']
         home_assistant_has(*names.values())
-        engine.editor.device_names = {meter: 'Office heater'}
         await engine.follow_entity_renames()
         self.assertEqual(engine.configuration.options()['device_modes'], {meter: 'monitoring'})
+        self.assertFalse([key for key in engine.operation_errors if 'meter' in key],
+                         'Settings left by a device the Energy Dashboard no longer lists are not reported')
+        # The dashboard still lists the device: it is named, also when the inventory is read after the lookup.
+        engine.editor.device_names = {meter: 'Office heater'}
+        await engine.follow_entity_renames()
         notice = engine.operation_errors['deleted_meter:'+meter]
         self.assertEqual(notice['severity'], 'warning')
         self.assertIn('Office heater', notice['title'])
