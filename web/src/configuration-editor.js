@@ -2743,7 +2743,7 @@ class ShsEnergyConfigPanel extends HTMLElement {
         .device-card summary { flex-wrap:wrap; gap:4px 12px; }
         .device-header-actions { margin-inline-start:auto; }
       }
-      @media (max-width:700px) { .topbar { padding:12px; position:relative; } .tabs { top:0; position:sticky; padding:8px 12px; display:grid; grid-template-columns:1fr 1fr; } .content { padding:16px 12px 88px; } .toolbar { display:grid; grid-template-columns:1fr 1fr; } .field-grid { grid-template-columns:1fr; } .card { padding:18px; border-radius:13px; } .device-card { padding:0; } .diagnostics dl div { grid-template-columns:1fr; gap:5px; } }
+      @media (max-width:700px) { .topbar { padding:12px; position:relative; } .tabs { top:0; position:sticky; padding:8px 12px; display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); } .tabs button { white-space:normal; padding:11px 8px; } .content { padding:16px 12px 88px; } .toolbar { display:grid; grid-template-columns:1fr 1fr; } .field-grid { grid-template-columns:1fr; } .card { padding:18px; border-radius:13px; } .device-card { padding:0; } .diagnostics dl div { grid-template-columns:1fr; gap:5px; } }
     </style>`;
   }
 }
