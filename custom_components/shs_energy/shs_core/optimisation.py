@@ -742,6 +742,59 @@ def _pooled_weekday_series(
     }
 
 
+BALANCE_FIELDS = ("grid_import_kwh", "grid_export_kwh", "solar_production_kwh",
+                  "battery_charge_kwh", "battery_discharge_kwh")
+
+
+def without_battery_losses(
+    rows: list[dict[str, Any]],
+    measured: list[dict[str, Any]],
+    house_w: Callable[[float, float, float, float], float],
+    fields: Iterable[str] = BALANCE_FIELDS,
+) -> list[dict[str, Any]]:
+    """The household quarters less what the battery installation itself lost.
+
+    Owner requirement, 16 December 2026. The plan adds the installation's losses
+    from its own model, in every quarter: idle, charging and discharging. The
+    grid, solar and battery meters have already measured them, so a base load
+    learned from those meters as they are counts each loss twice.
+
+    `measured` holds the quarters with every meter, and `house_w` is
+    `Conversion.house_w`. `fields` are the meters the home has; one it does not
+    have reads zero. A quarter in `rows` that Home Assistant no longer has the
+    meters for (home_days.py) keeps only its total, so it is lowered by what the
+    total included in the typical measured quarter. A whole-home meter that
+    never included the losses is therefore not lowered by them.
+    """
+    fields = tuple(field for field in BALANCE_FIELDS if field in set(fields))
+    house: dict[datetime, float] = {}
+    included: list[float] = []
+    for row in measured:
+        when, total = _timestamp(row.get("start")), row.get("total_load_kwh")
+        values = {field: row.get(field) for field in fields}
+        if when is None or "grid_import_kwh" not in fields or any(
+            type(value) not in (int, float) or not isfinite(value) or value < 0 for value in values.values()
+        ):
+            continue
+        watts = {field: values.get(field, 0.0) / SLOT_HOURS * 1000 for field in BALANCE_FIELDS}
+        kwh = house_w(watts["battery_charge_kwh"], watts["battery_discharge_kwh"], watts["solar_production_kwh"],
+                      watts["grid_import_kwh"] - watts["grid_export_kwh"]) * SLOT_HOURS / 1000
+        house[when.astimezone(timezone.utc)] = kwh
+        if type(total) in (int, float) and isfinite(total):
+            included.append(total - kwh)
+    if not house:
+        return rows
+    typical = max(0.0, median(included)) if included else 0.0
+    result = []
+    for row in rows:
+        when, total = _timestamp(row.get("start")), row.get("total_load_kwh")
+        kwh = None if when is None else house.get(when.astimezone(timezone.utc))
+        if kwh is None and type(total) in (int, float) and isfinite(total):
+            kwh = max(0.0, total - typical)
+        result.append(row if kwh is None else {**row, "total_load_kwh": round(kwh, 6)})
+    return result
+
+
 def build_base_load_model(
     actual_slots: list[dict[str, Any]],
     timezone_name: str,

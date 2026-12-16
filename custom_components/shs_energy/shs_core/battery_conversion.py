@@ -94,6 +94,20 @@ class Conversion:
         idle = max(self.idle_loss_w, charge_fixed + discharge_fixed) - represented
         return house_w - pv_w + solar + grid - self.discharge.output(discharge_dc_w) + idle
 
+    def house_w(self, charge_dc_w, discharge_dc_w, pv_w, net_grid_w):
+        """The household demand this model needs to reproduce a measured grid exchange.
+
+        The inverse of `net_grid`: what is left of the grid, solar and battery
+        meters once the losses `net_grid` adds have been taken out.
+        """
+        balance = max(0.0, net_grid_w + pv_w + discharge_dc_w - charge_dc_w)
+        house = balance
+        # One step is exact unless solar is charging the battery, where the
+        # source of the charge depends on the demand being solved for.
+        for _ in range(8):
+            house = min(balance, max(0.0, house + net_grid_w - self.net_grid(charge_dc_w, discharge_dc_w, pv_w, house)))
+        return house
+
 
 @dataclass(frozen=True)
 class LossWindow:

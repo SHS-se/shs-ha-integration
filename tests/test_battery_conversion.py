@@ -105,3 +105,16 @@ class ConversionTests(unittest.TestCase):
         self.assertEqual(unmeasured['charge_efficiency'],1)
         self.assertEqual(unmeasured['discharge_efficiency'],1)
         self.assertEqual(unmeasured['conversion'],model.wire())
+
+    def test_house_demand_is_what_is_left_of_the_meters_without_the_losses(self):
+        m=Conversion('s',Curve(.96,100),Curve(.95,0),Curve(.975,150),120)
+        for charge,discharge,pv in ((0,0,0),(4000,0,0),(0,900,0),(0,60,0),(0,0,2500),(1500,0,3000),(4000,0,2500),(2000,1000,0)):
+            for house in (0,40,700,2600):
+                net=m.net_grid(charge,discharge,pv,house)
+                with self.subTest(charge=charge,discharge=discharge,pv=pv,house=house):
+                    found=m.house_w(charge,discharge,pv,net)
+                    self.assertAlmostEqual(m.net_grid(charge,discharge,pv,found),net,places=3)
+                    self.assertAlmostEqual(found,house,delta=1)
+        # Meters a little out of step never give a negative house, or more than they measured.
+        self.assertEqual(m.house_w(0,0,0,50),0)
+        self.assertEqual(m.house_w(500,0,0,0),0)

@@ -157,6 +157,15 @@ on a whole-degree thermostat (such as the BHT-002) is 23 °C. A rounded value
 outside the command's range is still written, never rejected; the thermostat's
 resolution, not a second local envelope, decides what can be executed.
 
+User requirement, 16 December 2026: the battery installation's own losses are
+counted once. The plan adds them from the battery's conversion model in every
+quarter, idle, charging or discharging. The grid, solar and battery meters have
+already measured them, so the app takes them out of the household quarters before
+it learns the base load (`without_battery_losses`), with the same model it sends
+to the planner. Quarters remembered from before a vacation keep only their total
+and are lowered by what the total included in the typical measured quarter. The
+uploaded measurements are unchanged.
+
 User requirement, 23 October 2026: an unplugged car retains future charging
 planning and truthful cable telemetry. When a scheduled load cannot execute and
 its work must move, forced household replanning is mandatory, including for pool

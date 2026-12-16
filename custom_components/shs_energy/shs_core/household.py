@@ -24,7 +24,7 @@ from .native_configuration import native_options
 from .connection_health import ConnectionHealth, RetryBackoff
 from .operational_attention import pipeline_issue
 from .battery_live import BatteryLiveInputs
-from .battery_conversion import CONVERSION_EVIDENCE_MS
+from .battery_conversion import CONVERSION_EVIDENCE_MS, Conversion
 from .car_plug import observe_plug
 from .car_readiness import location_readiness
 from .durable_record import DurableRecord
@@ -122,6 +122,7 @@ from .device_observations import (
     with_device_observations,
 )
 from .optimisation import (
+    ACTUAL_FIELD_BY_CATEGORY,
     with_device_quarters,
     OptimisationInputError,
     REMEDY_DEFECT,
@@ -131,6 +132,7 @@ from .optimisation import (
     aggregate_device_changes,
     build_base_load_model,
     base_load_source,
+    without_battery_losses,
     calibration_summary,
     category_meters,
     normalized_fraction,
@@ -3766,6 +3768,21 @@ class Household:
             str(model["key"]) for model in device_models
         )
         current_residual_w = self._current_base_load_w(device_models, control_mappings)
+        # The same captured installation model serves physical execution,
+        # live planning and offline simulation. No aggregate AC efficiency is
+        # substituted for its directional curves or terminal/stored boundary.
+        physical = None
+        if battery_entity is not None:
+            model_runtime = getattr(self, "battery_model_runtime", None) or getattr(self, "battery_runtime", None)
+            if model_runtime is None:
+                raise OptimisationInputError("Battery physical model is unavailable", remedy=REMEDY_DEFECT)
+            physical = await model_runtime.async_planning_physics(options)
+            # The plan adds this model's losses itself, so base load is learned without them.
+            house_w = Conversion.read(physical["conversion"]).house_w
+            meters = {ACTUAL_FIELD_BY_CATEGORY[category] for category, entities in entities_by_category.items()
+                      if entities and category in ACTUAL_FIELD_BY_CATEGORY}
+            home_actuals = without_battery_losses(home_actuals, profile_actuals, house_w, meters)
+            profile_actuals = without_battery_losses(profile_actuals, profile_actuals, house_w, meters)
         base_load = build_base_load_model(
             home_actuals,
             str(self.ports.home().timezone),
@@ -3914,15 +3931,6 @@ class Household:
                 raise
             except ValueError as error:
                 raise OptimisationInputError(str(error)) from error
-        # The same captured installation model serves physical execution,
-        # live planning and offline simulation. No aggregate AC efficiency is
-        # substituted for its directional curves or terminal/stored boundary.
-        physical = None
-        if battery_entity is not None:
-            model_runtime = getattr(self, "battery_model_runtime", None) or getattr(self, "battery_runtime", None)
-            if model_runtime is None:
-                raise OptimisationInputError("Battery physical model is unavailable", remedy=REMEDY_DEFECT)
-            physical = await model_runtime.async_planning_physics(options)
         battery = None if battery_entity is None else {
             "capacity_kwh": battery_limits[OPT_BATTERY_CAPACITY_KWH],
             "soc": battery_soc,

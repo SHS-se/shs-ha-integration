@@ -34,7 +34,67 @@ from shs_core.optimisation import (  # noqa: E402
     validate_service_windows,
     validate_plan_contract,
     with_device_quarters,
+    without_battery_losses,
 )
+from shs_core.battery_conversion import Conversion, Curve  # noqa: E402
+
+
+class BatteryLossTests(unittest.TestCase):
+    """The plan adds the battery's losses from its model; base load must not hold them too."""
+
+    model = Conversion("s", Curve(.96, 100), Curve(.95, 0), Curve(.975, 150), 120)
+    house = 800.0
+
+    def rows(self, *, house_meter: bool = False) -> list[dict[str, Any]]:
+        rows = []
+        for index in range(96):
+            charge, discharge = (4000, 0) if index % 4 == 1 else (0, 700) if index % 4 == 2 else (0, 0)
+            net = self.model.net_grid(charge, discharge, 0, self.house)
+            row = {"start": (datetime(2026, 12, 1, tzinfo=timezone.utc) + timedelta(minutes=15 * index)).isoformat(),
+                   "grid_import_kwh": max(0, net) / 4000, "grid_export_kwh": max(0, -net) / 4000,
+                   "solar_production_kwh": 0.0, "battery_charge_kwh": charge / 4000, "battery_discharge_kwh": discharge / 4000}
+            row["total_load_kwh"] = self.house / 4000 if house_meter else (net - charge + discharge) / 4000
+            rows.append(row)
+        return rows
+
+    def test_every_loss_leaves_the_household_quarters(self) -> None:
+        rows = self.rows()
+        before = deepcopy(rows)
+        for row in without_battery_losses(rows, rows, self.model.house_w):
+            self.assertAlmostEqual(row["total_load_kwh"] * 4000, self.house, delta=1)
+        self.assertEqual(rows, before)
+
+    def test_a_meter_that_never_included_the_losses_is_not_lowered(self) -> None:
+        rows = self.rows(house_meter=True)
+        remembered = [{"start": "2026-11-01T00:00:00+00:00", "total_load_kwh": .3}]
+        for row in without_battery_losses(rows, rows, self.model.house_w):
+            self.assertAlmostEqual(row["total_load_kwh"] * 4000, self.house, delta=1)
+        self.assertAlmostEqual(without_battery_losses(remembered, rows, self.model.house_w)[0]["total_load_kwh"], .3, places=3)
+
+    def test_a_remembered_quarter_loses_what_its_total_typically_included(self) -> None:
+        rows = self.rows()
+        remembered = [{"start": "2026-11-01T00:00:00+00:00", "total_load_kwh": .3},
+                      {"start": "2026-11-01T00:15:00+00:00", "total_load_kwh": .01}]
+        result = without_battery_losses(remembered, rows, self.model.house_w)
+        typical = .3 - result[0]["total_load_kwh"]
+        self.assertGreaterEqual(typical * 4000, 120 - 1e-6)
+        self.assertLess(typical * 4000, 200)
+        self.assertEqual(result[1]["total_load_kwh"], 0)
+
+    def test_missing_meters_are_never_guessed(self) -> None:
+        rows = self.rows()
+        for row in rows:
+            del row["solar_production_kwh"]
+        # A home with solar whose meter has no readings keeps its quarters; one without solar is solved.
+        self.assertEqual(without_battery_losses(rows, rows, self.model.house_w), rows)
+        fields = {"grid_import_kwh", "grid_export_kwh", "battery_charge_kwh", "battery_discharge_kwh"}
+        self.assertAlmostEqual(without_battery_losses(rows, rows, self.model.house_w, fields)[1]["total_load_kwh"] * 4000,
+                               self.house, delta=1)
+        # One quarter without its meters is lowered like a remembered one.
+        rows = self.rows()
+        rows[0].pop("battery_charge_kwh")
+        self.assertLess(without_battery_losses(rows, rows, self.model.house_w)[0]["total_load_kwh"], rows[0]["total_load_kwh"])
+        self.assertEqual(without_battery_losses([], [], self.model.house_w), [])
 
 
 class QuarterAggregationTests(unittest.TestCase):

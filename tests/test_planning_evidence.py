@@ -1,9 +1,11 @@
 """Planning evidence keeps the measured model while avoiding duplicate history IO."""
 from datetime import datetime, timedelta, timezone
 import unittest
-from unittest.mock import AsyncMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 from household_fixture import Rig
+from shs_core.battery_conversion import Conversion, Curve, planning_physics
 from shs_core.optimisation import build_base_load_model
 
 
@@ -64,6 +66,49 @@ class PlanningEvidenceTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(actual_devices, previous_devices)
                     self.assertEqual(build_base_load_model(actual, 'Europe/Stockholm',
                         device_slots=actual_devices, modelled_device_keys=('pool',), now=end), expected)
+
+    async def test_base_load_is_learned_without_the_losses_the_plan_adds(self):
+        """The real snapshot capture: a home with a battery learns its house, one without keeps its meters."""
+        end = datetime(2026, 12, 10, 12, tzinfo=timezone.utc)
+        model = Conversion('s', Curve(.96, 100), Curve(.95, 0), Curve(.975, 150), 120)
+        rows = []
+        for index in range(96):
+            charge, discharge = (4000, 0) if index % 4 == 1 else (0, 700) if index % 4 == 2 else (0, 0)
+            net = model.net_grid(charge, discharge, 0, 800)
+            rows.append({'start': (end - timedelta(minutes=15 * (96 - index))).isoformat(),
+                         'grid_import_kwh': max(0, net) / 4000, 'grid_export_kwh': max(0, -net) / 4000,
+                         'battery_charge_kwh': charge / 4000, 'battery_discharge_kwh': discharge / 4000,
+                         'total_load_kwh': (net - charge + discharge) / 4000})
+        meters = {'grid_import': ['sensor.grid'], 'grid_export': ['sensor.export'],
+                  'battery_charge': ['sensor.charge'], 'battery_discharge': ['sensor.discharge'], 'solar_production': []}
+
+        class Captured(Exception):
+            pass
+
+        for battery in (True, False):
+            with self.subTest(battery=battery):
+                options = {'planning_mode': 'live', 'battery_enabled': battery, 'battery_soc_entity': 'sensor.soc'}
+                rig = Rig(now=end, options=options)
+                h = rig.household
+                rig.states['sensor.soc'] = SimpleNamespace(entity_id='sensor.soc', state='50',
+                    attributes={'unit_of_measurement': '%'}, last_updated=end, last_changed=end, last_reported=end)
+                h._entity_payload = lambda entity: {'entity_id': entity, 'state': '50', 'attributes': {'unit_of_measurement': '%'}}
+                h._refresh_counter_bounds = AsyncMock()
+                h._planning_actual_quarters = AsyncMock(return_value=(rows, []))
+                h._boiler_running_power_w = AsyncMock(return_value={})
+                h._supplier_price_catalog = lambda: {'configuration': {'price_area': 'synthetic'}, 'issued_at': end.isoformat()}
+                h.battery_model_runtime = SimpleNamespace(async_planning_physics=AsyncMock(return_value=planning_physics(model, {})))
+                with patch('shs_core.household.supplier_price_forecast', return_value={}), \
+                        patch('shs_core.household.build_base_load_model', side_effect=Captured) as learned:
+                    with self.assertRaises(Captured):
+                        await h._build_optimisation_snapshot(options, meters, [],
+                            {'home_planning_configuration': {'battery': {'included': True}}}, [])
+                given = [row['total_load_kwh'] * 4000 for row in learned.call_args.args[0]]
+                if battery:
+                    for watts in given:
+                        self.assertAlmostEqual(watts, 800, delta=1)
+                else:
+                    self.assertEqual(given, [row['total_load_kwh'] * 4000 for row in rows])
 
     async def test_upload_still_attaches_soc_to_measured_energy(self):
         start = datetime(2026, 10, 6, 12, tzinfo=timezone.utc)
