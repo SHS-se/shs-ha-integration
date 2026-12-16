@@ -7,6 +7,7 @@ import json
 import logging
 from pathlib import Path
 from time import perf_counter, thread_time
+from zoneinfo import ZoneInfo
 
 import voluptuous as vol
 from homeassistant.components import websocket_api
@@ -43,7 +44,7 @@ from .shs_core.battery_supply import proportional_supply
 from .shs_core.command_transport import CommandTransport
 from .shs_core.controller_inputs import ControllerInputs
 from .shs_core.device_gateway import DeviceGateway, DeviceIntent
-from .shs_core.device_operations import ControlDeadlineError, ControlObservationError, PowerHistoryError, HeatingDeferred
+from .shs_core.device_operations import ControlDeadlineError, ControlObservationError, PowerHistoryError, HeatingDeferred, heat_pump_by_mode
 from .shs_core.gateway_journal import AdmissionPending, ConfigurationPending, GatewayJournal, GatewayConflict, digest
 from .shs_core.gateway_service import GatewayService, AppConnection
 from .shs_core.ev_charge_override import EvChargeOverride
@@ -60,6 +61,8 @@ from .shs_core.grid_capacity import capped_intention, ev_current_ceiling
 from .shs_core.connection_health import RetryBackoff
 from .shs_core import run_priority
 from .shs_core.run_priority import valid_run
+from .shs_core.heat_pump_protection import explain, ramping, withheld_until
+from .shs_core.notifications import Notifications, phones
 from math import isfinite
 
 _LOGGER = logging.getLogger(__name__)
@@ -179,6 +182,9 @@ class HomeAssistantSource:
             entity_device_ids={entity:device for entity, entry in thermometers.items() if (device:=getattr(entry, 'device_id', None))},
             diagnostic_entities=sorted(entity for entity, entry in thermometers.items()
                 if getattr(getattr(entry, 'entity_category', None), 'value', getattr(entry, 'entity_category', None)) == 'diagnostic'),
+            # The phones with the Home Assistant app, offered for notifications.
+            phones=sorted(state.entity_id for state in h.states.async_all() if state.entity_id.startswith('notify.')
+                and getattr(registry.async_get(state.entity_id), 'platform', None) == 'mobile_app'),
             platforms={entity:item.platform for entity in entities if (item:=registry.async_get(entity))}))
 
     def sources(self):
@@ -1304,8 +1310,17 @@ class HomeAssistantSource:
         draw = power(self.report(sensor), source=sensor)[0]
         record = self.service.physical.ownership.records.get(owner, {})
         attrs = native['attributes']
+        now = datetime.now(timezone.utc)
+        # A heat pump switched between Heat and Off starts by the same decision
+        # that keeps it running. Decided by the whole-house check alone, a start
+        # counted on battery charge that live priority gave straight back, and
+        # the unit was switched on and off every few seconds (16 December 2026).
+        heat_pump = thermostat and heat_pump_by_mode(model, mapping)
+        starting = heat_pump and native['state'] == 'off'
+        if starting and (not requested or record.get('manual_override') or withheld_until(record, now) is not None):
+            return None  # Not about to start, so it claims no power from the others.
         if thermostat:
-            if not entity.startswith('climate.') or native['state'] != 'heat':
+            if not entity.startswith('climate.') or native['state'] != 'heat' and not starting:
                 return None
             temperature = finite(attrs['current_temperature'])
             running = attrs.get('hvac_action') == 'heating'
@@ -1323,12 +1338,19 @@ class HomeAssistantSource:
         want = draw if running and draw > 0 else self.mapped_power_bound(mapping)
         if not want:
             return None
-        identity = self.describe_import(owner, entity, native['state'])['device']
+        identity = self.describe_import(owner, entity, 'heat' if starting else native['state'])['device']
+        present = draw if running else 0.0
+        if heat_pump and not starting and ramping(record, now):
+            # Its compressor takes minutes to use the power it was admitted
+            # for. Until then no other load grows into it.
+            present = max(draw, self.mapped_power_bound(mapping) or 0.0)
         return dict(owner=owner, kind='heat', identity=identity, draw_w=draw, metered=True, want_w=want,
-            step_w=0, floor_w=want, present_w=draw if running else 0.0, running=running,
+            step_w=0, floor_w=want, present_w=present,
+            # Off stops a heat pump, so one in Heat counts as running while idle.
+            running=running or heat_pump and not starting,
             slack_h=run_priority.heat_slack_h(parameters.get('run'), now_ms, temperature),
             sources=(sensor, entity), key=(owner, native['state'], attrs.get('hvac_action'), attrs.get('temperature'),
-                                         temperature, draw, bool(waiting)))
+                                         temperature, draw, bool(waiting), present))
 
     def priority_pass(self, ev=None):
         """One decision over every load that can act now; None when there is none.
@@ -2346,6 +2368,22 @@ class HomeAssistantSource:
             pass
         return scheduled
 
+    def device_name(self, owner):
+        """The name the household knows this device by."""
+        catalogue = getattr(getattr(self.entry, 'runtime_data', None), 'catalogue', None) or {}
+        row = next((row for row in catalogue.get('devices', ())
+                    if row.get('permission', {}).get('controller_id') == owner), None)
+        return row['name'] if row else 'Pool heater' if owner == 'pool' else owner.removeprefix('device:')
+
+    def heat_pump_protection_tripped(self, owner, row):
+        """Tell the household that SHS stopped starting a heat pump (docs/notifications.md)."""
+        again = datetime.fromisoformat(row['retry_at']).astimezone(ZoneInfo(self.hass.config.time_zone))
+        self.entry.async_create_background_task(self.hass, self.service.notifications.post(
+            'heat_pump_protection', f"heat_pump:{owner}:{row['tripped_at']}", 'heat_pump_'+owner,
+            f'{self.device_name(owner)}: heat pump protection',
+            f"{explain(row)} at {again:%H:%M} ({self.hass.config.time_zone}). "
+            'To keep it off, set the device to Verification in SHS.'), name='shs_safety_alert')
+
     def attach(self):
         @callback
         def matches(data):
@@ -2471,6 +2509,16 @@ async def open_gateway(hass, entry):
     service.heating = HeatingOverrides(GatewayRecord(stream, 'heating_overrides'), service.heating_changed)
     service.ev_override = EvChargeOverride(GatewayRecord(stream, 'ev_charge_override'), service.heating_changed)
     service.vacation = VacationMode(GatewayRecord(stream, 'vacation'), service.vacation_changed)
+    async def show_alert(key, title, message):
+        async with asyncio.timeout(30):
+            await hass.services.async_call('persistent_notification', 'create',
+                {'notification_id':'shs_'+key, 'title':title, 'message':message}, blocking=True)
+    async def push_alert(entity, title, message):
+        async with asyncio.timeout(30):
+            await hass.services.async_call('notify', 'send_message',
+                {'entity_id':entity, 'title':title, 'message':message}, blocking=True)
+    service.notifications = Notifications(GatewayRecord(stream, 'notifications'),
+        targets=lambda kind:phones(source.options(), kind), show=show_alert, push=push_alert)
     source.service = service
     source.configuration = ExecutionConfiguration(GatewayRecord(stream,'execution_configuration'),
         source.invalidate, source.capture_configuration)
@@ -2490,6 +2538,7 @@ async def open_gateway(hass, entry):
         configuration_pending=service.admission_pending, control_notices=source.control_notices)
     service.physical.ev_override = service.ev_override
     service.physical.manual_override_changed = service.device_override_changed
+    service.physical.heat_pump_protection_tripped = source.heat_pump_protection_tripped
     now = lambda:int(datetime.now(timezone.utc).timestamp()*1000)
     service.battery = BatteryGateway(stream,service.physical,source.options,source.report,now,
         authorize=service.authorize,session=service.session,context=service.context, coordinate=source.coordinate_battery,
@@ -2499,6 +2548,7 @@ async def open_gateway(hass, entry):
         await service.heating.load(source.options())
         await service.ev_override.load()
         await service.vacation.load()
+        await service.notifications.load()
         admission = await stream.call('load_record','source_admission')
         if admission is not None:
             source.install_bindings(admission)
@@ -2512,9 +2562,11 @@ async def open_gateway(hass, entry):
         source.attach()
         await source.capture_configuration()
         entry.async_create_background_task(hass, source.learn_device_draws(), name='shs_device_draw')
+        entry.async_create_background_task(hass, service.notifications.run(), name='shs_notifications')
     except BaseException:
         service.heating.close()
         service.vacation.close()
+        service.notifications.close()
         await stream.close()
         await hass.async_add_executor_job(journal.close)
         raise

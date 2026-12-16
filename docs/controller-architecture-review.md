@@ -457,7 +457,7 @@ a notification delivery framework is not.
 | --- | --- |
 | Thermal modelling | General room/pool/tank dynamics, losses, COP and shared-compressor allocation; calibrated state and held-out recovery/service evidence before thermal policy execution |
 | Direct user controls | Room adjustments and charge-by-time requests through one revisioned intent owner; persistence, expiry, conflicting edits and acknowledgement of effective intent |
-| Notifications | Triggers, timing, location treatment, channels, configuration, deduplication and durable retry/delivery; an unplugged EV example is not a complete notification contract |
+| Notifications | Triggers, timing, location treatment, channels, configuration, deduplication and durable retry/delivery; an unplugged EV example is not a complete notification contract First part specified and built on 16 December 2026 for heat pump protection: [notifications](notifications.md) |
 
 ## Release gates and next implementation step
 

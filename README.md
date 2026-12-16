@@ -371,8 +371,8 @@ energy remains an economic option under real limits. It includes deliberate
 economically useful battery drawdown to leave capacity for intermittent PV peaks,
 with native fast buffering instead of mode changes for every cloud. It adds
 bounded transient sensor degradation and visible control faults. Unplugged but
-planned EV charging is one example of how future notifications could work; the
-notification framework is out of scope and needs a full specification later.
+planned EV charging is one example of how future notifications could work; only
+[safety alerts](docs/notifications.md) are built, for [heat pump protection](docs/heat-pump-protection.md).
 Desired charging remains independent of current cable/location; actual execution
 and achieved service stay separate. These additions are target work.
 Direct room +/- and charge-by-time API/entity design is deferred to a later

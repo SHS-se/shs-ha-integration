@@ -40,6 +40,7 @@ class GatewayService:
         self.heating = None
         self.ev_override = None
         self.vacation = None
+        self.notifications = None
         self.reconciliation = None
         self.pending = {}
         self.projection = None
@@ -453,6 +454,8 @@ class GatewayService:
                 self.heating.close()
             if self.vacation is not None:
                 self.vacation.close()
+            if self.notifications is not None:
+                self.notifications.close()
             self.source.closed = True
             self.stream.listeners.discard(self.receipts_changed)
             self.revoke()

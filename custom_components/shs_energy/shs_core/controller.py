@@ -240,6 +240,8 @@ class ScheduledController(DeviceOperations):
             if capacity_shortfall:
                 return execution_issue(device, status, title="scheduled work needs to move", severity="warning",
                                        next_step="SHS requests a revised plan for the affected work.")
+            if status.get("heat_pump_protection"):
+                return execution_issue(device, status, title="heat pump protection is on")
             return execution_issue(device, status)
         if status["mode"] == "control_verification":
             if status.get("handover_pending"):

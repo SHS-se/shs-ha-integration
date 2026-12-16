@@ -437,6 +437,17 @@ def _configuration_sections(*, battery_control_required=False, house_control_req
             ],
         },
         {
+            "id": "notifications",
+            "tab": "notifications",
+            "title": "Notifications",
+            "fields": [
+                # One notify_<kind> switch for each kind of notice (docs/notifications.md).
+                _field("notify_heat_pump_protection", "Heat pump protection", "toggle",
+                       help_text="Sent when SHS stops starting a heat pump because it was started too often in a short time, which can wear it out. It says which heat pump, and when SHS will try again."),
+                _field("notification_entities", "Phones", "entities", domains=("notify",)),
+            ],
+        },
+        {
             "id": "thermal_sources",
             "tab": "energy",
             "title": "Shared outdoor conditions",

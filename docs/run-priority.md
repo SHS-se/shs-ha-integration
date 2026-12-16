@@ -98,6 +98,14 @@ heater on or off). The same calculation restores power as capacity returns.
   and keep the current allocation.
 - A boost above the plan earns delivery credit, so it is reclaimed first only
   while the run stays on track without it.
+- A room heat pump waiting in Off is decided by the same sharing, sized as it
+  will be once it runs, and starts only at the share it would keep. After a
+  start its full demand stays reserved for ten minutes or until it draws that
+  much. In Heat it is paused only on measured import above the limit. On 16
+  December 2026 the start was decided by the whole-house check, which made the
+  battery give way, while live priority gave that power back to the battery, so
+  an air conditioner was switched on and off every few seconds. See
+  [heat pump protection](heat-pump-protection.md).
 - A heater pause starts only on measured import above the limit. An idle
   heater contributes its measured draw. Heater relief needs a grid meter and a
   power meter on the heater.

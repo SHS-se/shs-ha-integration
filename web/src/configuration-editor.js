@@ -1,4 +1,4 @@
-const TABS = [["energy", "Energy & planning"], ["devices", "Devices"], ["rooms", "Rooms"]];
+const TABS = [["energy", "Energy & planning"], ["devices", "Devices"], ["rooms", "Rooms"], ["notifications", "Notifications"]];
 const DEVICE_SETTINGS = [["category", "Category"], ["control_type", "Control method"], ["load_type", "Load characteristic"]];
 const DEVICE_MODES = [["control_verification", "Verification"], ["controlling", "Controlling"]];
 const SCHEDULE_ACTIONS = {
@@ -762,6 +762,15 @@ class ShsEnergyConfigPanel extends HTMLElement {
       this.shadowRoot.querySelector(`[data-device-setting="${setting}"][data-device-key="${CSS.escape(key)}"]`)?.focus();
       return;
     }
+    if (element.dataset.phone) {
+      const chosen = (this._draft.notification_entities || []).filter(id => id !== element.dataset.phone);
+      if (element.checked) chosen.push(element.dataset.phone);
+      this._draft.notification_entities = chosen.length ? chosen.sort() : null;
+      this._notice = "";
+      this._render();
+      this.shadowRoot.querySelector(`[data-phone="${CSS.escape(element.dataset.phone)}"]`)?.focus();
+      return;
+    }
     if (element.dataset.share) {
       const excluded = new Set(this._draft.excluded_device_readings || []);
       if (element.checked) excluded.delete(element.dataset.share); else excluded.add(element.dataset.share);
@@ -1499,6 +1508,23 @@ class ShsEnergyConfigPanel extends HTMLElement {
       ${sections.map(s => this._renderSection(s, values)).join("")}
       <p class="muted">Planning weather and location use the installation address saved on the SHS website.</p>
       <details class="card compact"><summary>Current readings · ${selected.length} selected sources</summary><div class="table-wrap"><table><thead><tr><th>Source</th><th>Used for</th><th>Reading</th><th>Last update</th><th>Selected in</th></tr></thead><tbody>${selected.map(({ field, entity, id }) => `<tr><td>${this._escape(entity?.name || id)}</td><td>${this._escape(field.label)}</td><td>${this._escape(entity ? `${entity.state} ${entity.unit || ""}` : "Unavailable")}</td><td>${this._time(entity?.last_updated)}</td><td>${this._data.configured_keys?.includes(field.key) ? "SHS configuration" : "HA Energy / discovery"}</td></tr>`).join("")}</tbody></table></div></details>`;
+  }
+
+  _renderNotifications() {
+    const fields = this._data.sections.find(section => section.id === "notifications")?.fields || [];
+    const kinds = fields.filter(field => field.kind === "toggle");
+    const chosen = this._draft.notification_entities || [];
+    const notifiers = this._data.entities.filter(entity => entity.domain === "notify");
+    const known = notifiers.some(entity => entity.phone) ? notifiers.filter(entity => entity.phone || chosen.includes(entity.entity_id)) : notifiers;
+    const phones = [...known, ...chosen.filter(id => !known.some(entity => entity.entity_id === id)).map(id => ({entity_id: id, missing: true}))];
+    const row = (token, attributes, checked, name, help) => `<label class="check-row field" ${token}><input type="checkbox" ${attributes} ${checked ? "checked" : ""}><span><strong>${this._escape(name)}</strong>${help ? `<small>${this._escape(help)}</small>` : ""}</span></label>`;
+    return `<section class="card"><h2>Push notifications</h2><p class="muted">Choose which ones you want on your phone.</p>
+      ${kinds.map(field => row(`data-field-token="configuration::${this._escape(field.key)}"`, `data-field-key="${this._escape(field.key)}" data-scope="configuration" data-device-key=""`, this._draft[field.key] !== false, field.label, field.help)).join("")}
+      <p class="muted">These always appear in Home Assistant too, also when the push is off.</p></section>
+      <section class="card" data-field-token="configuration::notification_entities"><h2>Phones</h2><p class="muted">Choose which phones receive them.</p>
+      ${phones.map(phone => row("", `data-phone="${this._escape(phone.entity_id)}"`, chosen.includes(phone.entity_id), phone.name || phone.entity_id, phone.missing ? "No longer in Home Assistant." : "")).join("")
+        || "<p>No phones found. Install the Home Assistant app on a phone and sign in to this home.</p>"}
+      ${phones.length && !chosen.length ? '<p role="status">No phone is chosen, so no push notifications are sent.</p>' : ""}</section>`;
   }
 
   _renderSourceReview(deviceMeters) {
@@ -2410,6 +2436,7 @@ class ShsEnergyConfigPanel extends HTMLElement {
     if (this._tab === "energy") return this._renderEnergy();
     if (this._tab === "devices") return this._renderDevices();
     if (this._tab === "rooms") return this._renderRooms();
+    if (this._tab === "notifications") return this._renderNotifications();
     if (this._tab === "schedule") return this._renderSchedule();
     return this._renderStatus();
   }
@@ -2515,6 +2542,11 @@ class ShsEnergyConfigPanel extends HTMLElement {
       .schedule-device h2 { font-size:17px; }
       .schedule-device .choices { margin:6px 0; padding:2px 0; }
       .choice-row { display:grid; grid-template-columns:1fr auto; gap:8px; padding:10px 0; }
+      .check-row { display:grid; grid-template-columns:24px 1fr; gap:12px; align-items:start; padding:12px 0; cursor:pointer; }
+      .check-row input { width:22px; height:22px; min-height:0; margin:0; padding:0; accent-color:var(--primary-color); }
+      .check-row input:focus-visible { outline:3px solid var(--primary-color); outline-offset:3px; }
+      .check-row strong, .check-row small { display:block; }
+      .check-row small { margin-top:4px; font-size:14px; line-height:1.45; color:var(--secondary-text-color); }
       .choice-row small { grid-column:1/-1; color:var(--secondary-text-color); }
       .choices { border-top:1px solid var(--divider-color); border-bottom:1px solid var(--divider-color); margin:14px 0; padding:8px 0; }
       .filters { display:flex; gap:12px; margin:18px 0; flex-wrap:wrap; }
@@ -2711,7 +2743,7 @@ class ShsEnergyConfigPanel extends HTMLElement {
         .device-card summary { flex-wrap:wrap; gap:4px 12px; }
         .device-header-actions { margin-inline-start:auto; }
       }
-      @media (max-width:700px) { .topbar { padding:12px; position:relative; } .tabs { top:0; position:sticky; padding:8px 12px; } .content { padding:16px 12px 88px; } .toolbar { display:grid; grid-template-columns:1fr 1fr; } .field-grid { grid-template-columns:1fr; } .card { padding:18px; border-radius:13px; } .device-card { padding:0; } .diagnostics dl div { grid-template-columns:1fr; gap:5px; } }
+      @media (max-width:700px) { .topbar { padding:12px; position:relative; } .tabs { top:0; position:sticky; padding:8px 12px; display:grid; grid-template-columns:1fr 1fr; } .content { padding:16px 12px 88px; } .toolbar { display:grid; grid-template-columns:1fr 1fr; } .field-grid { grid-template-columns:1fr; } .card { padding:18px; border-radius:13px; } .device-card { padding:0; } .diagnostics dl div { grid-template-columns:1fr; gap:5px; } }
     </style>`;
   }
 }

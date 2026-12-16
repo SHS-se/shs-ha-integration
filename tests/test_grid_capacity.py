@@ -18,6 +18,7 @@ from shs_core.device_operations import ControlDeadlineError, ControlObservationE
 from shs_core.device_gateway import DeviceIntent, DeviceGateway
 from shs_core.gateway_journal import AdmissionPending
 from shs_core.native_configuration import native_options
+from shs_core.heat_pump_protection import note_start, note_stop
 from shs_core.run_priority import QUARTER_MS as QUARTER
 
 
@@ -1020,6 +1021,133 @@ class LiveImportTests(unittest.IsolatedAsyncioTestCase):
         await self.waiting_car_beside_charging_battery(self.car_run(hours=2, planned_w=3450))
         self.assertEqual(await self.evaluations_following_the_switch(), [('off', 5)] + [('on', 5)] * 5)
         self.assertLess(self.source.priority_last['granted']['battery'], 2530, 'The battery yields to the car')
+
+    # 16 December 2026: an air conditioner waiting in Off beside a charging
+    # battery was switched to Heat and back to Off every few seconds. The same
+    # fault as the car's above: the start counted on battery charge that live
+    # priority gave straight back (docs/heat-pump-protection.md).
+
+    async def waiting_heat_pump_beside_charging_battery(self, *, pressing, temperature=19.5):
+        """A planned air-conditioner run that fits only if the battery charges slower."""
+        self.active_ev(house=9000, grid=13100)
+        self.rows['switch.ev']['state'] = 'off'
+        self.rows['sensor.ev']['state'] = '0'
+        self.scheduled_room(temperature=temperature, floor_c=19.0, measured_w=0, action='off')
+        self.rows['climate.room']['state'] = 'off'
+        self.source.power_peaks['sensor.room_power'] = 3500
+        parameters = self.source.capacity['coordination']['intents']['device:room']['parameters']
+        parameters.update(models=[{'key':'room', 'category':'heating', 'control_type':'setpoint', 'load_type':'inverter'}],
+                          commands={'room':{'type':'heating_schedule', 'heating':True}})
+        intents = self.source.capacity['coordination']['intents']
+        self.charging_battery(measured_w=4000, soc='54')
+        self.source.capacity['coordination']['intents'] = intents
+        minutes = 12 if pressing == 'battery' else 600
+        await self.source.request('battery_capacity', {'charge_run':{
+            'run':self.battery_run(minutes=minutes, target_wh=10600),
+            'want_w':self.conversion.grid_charge.input(4000)}})
+
+    async def heat_pump_evaluations(self, count=12):
+        """Evaluate the start and the running check in turn, with the battery following its share.
+
+        The unit answers at once but draws nothing for the first evaluations,
+        as a compressor does. Returns the modes it was put in.
+        """
+        intent = DeviceIntent(**self.source.capacity['coordination']['intents']['device:room'])
+        record = self.physical.ownership.records.setdefault('device:room', {'options':self.source.options(), 'originals':{'climate.room':22}})
+        modes, since_heat = [], 0
+        for _ in range(count):
+            shed = self.source.scheduled_heat_shed('device:room')
+            native = self.rows['climate.room']
+            if shed:
+                if native['state'] == 'heat':
+                    note_stop(record)
+                native.update(state='off')
+                native['attributes']['hvac_action'] = 'off'
+                self.source.clear_import_claim('device:room')
+            elif native['state'] == 'off':
+                try:
+                    self.assertTrue(self.source.external_ready('device:room', entity='climate.room', value='heat', require_battery_release=False))
+                except ControlDeadlineError:
+                    self.source.claim_import(intent, 'climate.room', 'heat')
+                else:
+                    self.source.clear_import_claim('device:room')
+                    native.update(state='heat')
+                    native['attributes']['hvac_action'] = 'idle'
+                    note_start(record, datetime.now(timezone.utc))
+                    since_heat = 0
+            if native['state'] == 'heat':
+                since_heat += 1
+                drawing = since_heat > 4
+                native['attributes']['hvac_action'] = 'heating' if drawing else 'idle'
+                self.rows['sensor.room_power']['state'] = '2900' if drawing else '20'
+            else:
+                self.rows['sensor.room_power']['state'] = '0'
+            modes.append(native['state'])
+            def meters():
+                house = 9000 + float(self.rows['sensor.room_power']['state'])
+                charge = self.conversion.grid_charge.input(float(self.rows['sensor.battery']['state']))
+                self.rows['sensor.house']['state'], self.rows['sensor.grid']['state'] = str(house), str(round(house + charge))
+                self.source.observed_serial += 1
+            meters()
+            self.assertLessEqual(float(self.rows['sensor.grid']['state']), 15000, 'The import limit holds throughout')
+            capacity = await self.source.request('battery_capacity', {'charge_run':self.source.charge_run})
+            budget = capacity['import_limit_w'] - capacity['external_import_w']
+            charge = max(0.0, min(4000.0, self.conversion.grid_charge.output(max(0.0, budget))) // 100 * 100)
+            self.rows['sensor.battery']['state'] = str(round(charge))
+            self.rows['number.charge']['state'] = str(round(charge / 1000, 1))
+            meters()
+            self.assertLessEqual(float(self.rows['sensor.grid']['state']), 15000, 'The import limit holds throughout')
+        return modes
+
+    @staticmethod
+    def starts(modes):
+        return sum(now == 'heat' and before == 'off' for before, now in zip(['off', *modes], modes))
+
+    async def test_heat_pump_does_not_start_on_charge_a_more_pressing_battery_keeps(self):
+        await self.waiting_heat_pump_beside_charging_battery(pressing='battery')
+        self.assertEqual(await self.heat_pump_evaluations(), ['off'] * 12)
+        self.assertLess(self.source.priority_last['slack_h']['battery'], self.source.priority_last['slack_h']['device:room'])
+        self.assertGreater(float(self.rows['sensor.battery']['state']), 3900, 'The battery is not held back for a run that waits')
+
+    async def test_more_pressing_heat_pump_starts_once_on_released_battery_charge_and_keeps_running(self):
+        await self.waiting_heat_pump_beside_charging_battery(pressing='room')
+        modes = await self.heat_pump_evaluations()
+        self.assertEqual((self.starts(modes), modes[-1]), (1, 'heat'), modes)
+        self.assertGreater(float(self.rows['sensor.battery']['state']), 0, 'The battery keeps what is left')
+
+    async def test_heat_pump_in_heat_is_switched_off_only_on_measured_overload(self):
+        # A battery that becomes the more pressing run takes no power back
+        # from a unit whose compressor is idling or still starting.
+        await self.waiting_heat_pump_beside_charging_battery(pressing='battery')
+        self.rows['climate.room']['state'] = 'heat'
+        for action, draw in (('idle', 20), ('heating', 40), ('heating', 2900)):
+            with self.subTest(action=action, draw=draw):
+                self.rows['climate.room']['attributes']['hvac_action'] = action
+                self.rows['sensor.room_power']['state'] = str(draw)
+                self.rows['sensor.grid']['state'] = '14900'
+                self.source.observed_serial += 1
+                self.assertFalse(self.source.scheduled_heat_shed('device:room'))
+                self.rows['sensor.grid']['state'] = '15900'
+                self.source.observed_serial += 1
+                self.assertTrue(self.source.scheduled_heat_shed('device:room'))
+
+    async def test_only_a_heat_pump_about_to_start_claims_power(self):
+        await self.waiting_heat_pump_beside_charging_battery(pressing='room')
+        record = self.physical.ownership.records['device:room'] = {
+            'options':self.source.options(), 'originals':{'climate.room':22}}
+        def waiting():
+            return [c['owner'] for c in self.source.heat_candidates(self.now_ms())]
+        self.assertEqual(waiting(), ['device:room'])
+        now = datetime.now(timezone.utc)
+        record['manual_override'] = {'expires_at':(now + timedelta(minutes=5)).isoformat()}
+        self.assertEqual(waiting(), [], 'Switched off by hand')
+        del record['manual_override']
+        record['heat_pump_protection'] = {'starts':[], 'retry_at':(now + timedelta(minutes=5)).isoformat()}
+        self.assertEqual(waiting(), [], 'Stopped for its protection')
+        del record['heat_pump_protection']
+        command = self.source.capacity['coordination']['intents']['device:room']['parameters']['commands']['room']
+        command['heating'] = False
+        self.assertEqual(waiting(), [], 'No heat planned')
 
     # 20 November 2026, 06:05: the car's current hunted between 10 and 13 A.
     # The 5 s grid meter moved before the car's meter (25-60 s) and Tessie's

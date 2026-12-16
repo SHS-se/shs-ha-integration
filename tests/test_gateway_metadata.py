@@ -247,8 +247,13 @@ class MetadataTests(unittest.IsolatedAsyncioTestCase):
             adapter.HomeAssistantSource.report.__globals__[key]=value
         from math import isfinite
         from shs_core import run_priority
+        from shs_core.device_operations import heat_pump_by_mode
+        from zoneinfo import ZoneInfo
+        from shs_core.heat_pump_protection import explain, ramping, withheld_until
         from shs_core.heating_overrides import active_heating, relay_heat, room_temperature
         adapter.HomeAssistantSource.report.__globals__.update(run_priority=run_priority, isfinite=isfinite,
+            heat_pump_by_mode=heat_pump_by_mode, ramping=ramping, withheld_until=withheld_until,
+            explain=explain, ZoneInfo=ZoneInfo,
             valid_run=run_priority.valid_run, active_heating=active_heating, relay_heat=relay_heat,
             room_temperature=room_temperature)
         self.source = adapter.HomeAssistantSource(self.hass, entry)
@@ -645,6 +650,13 @@ class MetadataTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.source.last_context['entity_device_ids'], {'sensor.synthetic_air': 'device-air',
             'sensor.synthetic_air_chip': 'device-air', 'sensor.synthetic_alarm_air': 'device-alarm'})
         self.assertEqual(self.source.last_context['diagnostic_entities'], ['sensor.synthetic_air_chip', 'sensor.synthetic_template_air'])
+
+    async def test_the_phones_with_the_home_assistant_app_reach_the_app(self):
+        entries = {'notify.synthetic_phone': SimpleNamespace(id='registry-phone', platform='mobile_app'),
+                   'notify.synthetic_service': SimpleNamespace(id='registry-service', platform='synthetic')}
+        self.hass.states.async_all = lambda: [SimpleNamespace(entity_id=entity, attributes={}) for entity in (*entries, 'notify.unregistered')]
+        self.source.request.__globals__['er'].async_get(self.hass).async_get = entries.get
+        self.assertEqual(self.source.context()['phones'], ['notify.synthetic_phone'])
 
     async def test_device_area_move_and_area_rename_reach_the_app_without_handover(self):
         self.hass.entity_areas = {'sensor.pool_heater_power': 'pool_pump_room'}

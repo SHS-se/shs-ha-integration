@@ -25,6 +25,7 @@ from .device_commands import actuator_targets, execution_setup_errors, slot_comm
 from .hot_water import is_hot_water, heating_permission, hot_water_setup_errors, HotWaterConfigurationError
 from .device_controls import device_planning_path, pool_control_errors, pool_control_mapping, planning_path
 from .device_controls import pool_requested_w, pool_permission
+from .heat_pump_protection import HeatPumpProtected, check_start, is_heat_pump, note_start, note_stop, result as protected_result
 from .heating_overrides import DEFAULT_MINUTES, heating_binding, relay_heat, room_temperature
 from .ev_charge_override import (URGENT_SLACK_H, capacity_kwh, charge_need_kwh, efficiency,
                                  override_current, override_slack_h)
@@ -280,6 +281,11 @@ class DeviceOperations:
             # setting is not sent again (20 November 2026: rewritten every
             # ten seconds because the echo had settled the change).
             equal = True
+        protected = None
+        if not equal and not self.verifying and not self.restoring and value in ("on", "heat", "off"):
+            protected = self.heat_pump_record()
+            if protected is not None and value != "off" and state.state == "off":
+                await self.check_heat_pump_start(protected)
         _, service, service_data = native.action.service_call()
         data = {key: item for key, item in service_data.items() if key != "entity_id"}
         now = datetime.now(timezone.utc)
@@ -325,6 +331,10 @@ class DeviceOperations:
                     self.command_times[entity] = datetime.now(timezone.utc)
                     if getattr(self, "device", None) == "ev":
                         self.__dict__.setdefault("ev_sends", {})[entity] = (value, self.command_times[entity])
+                    if protected is not None and value == "off":
+                        note_stop(protected)
+                    elif protected is not None and state.state == "off":
+                        note_start(protected, self.command_times[entity])
                     command.update(called=True, transport="ambiguous")
 
                 command["command_id"] = self.command_identity()
@@ -337,13 +347,42 @@ class DeviceOperations:
             if record is not None and not self.restoring and service != 'set_hvac_mode':
                 record.setdefault("last_commands", {})[entity] = value
                 await self.save()
+            elif protected is not None:
+                await self.save()
             # Service completion records an accepted setting. Ordinary readings
             # and explicit device workflows assess the physical response.
         except (Exception, asyncio.CancelledError) as err:
             command["error"] = str(err) or type(err).__name__
+            if protected is not None and command.get("called") and isinstance(err, Exception):
+                await self.save()  # It may have reached the unit, so it counts.
             raise
         finally:
             command["completed_at"] = datetime.now(timezone.utc).isoformat()
+
+    def heat_pump_record(self):
+        """The ownership record of the heat pump this command is for, or None."""
+        device = getattr(self, "device", None)
+        if device != "pool" and not str(device).startswith("device:"):
+            return None
+        key = device.removeprefix("device:")
+        model = next((m for m in (self.execution_plan() or {}).get("device_models", ()) if m.get("key") == key), None)
+        return self.ownership.records.get(device) if is_heat_pump(device, model) else None
+
+    async def check_heat_pump_start(self, record):
+        """The circuit breaker: withhold a start that would be one too many (docs/heat-pump-protection.md)."""
+        try:
+            check_start(record, datetime.now(timezone.utc))
+        except HeatPumpProtected as protection:
+            self.device_deadline("heat_pump_protection", datetime.fromisoformat(protection.row["retry_at"]))
+            if protection.tripped_now:
+                _LOGGER.error("%s: heat pump protection tripped after %s starts within an hour; next start no earlier than %s",
+                              self.device, protection.row["tripped_starts"], protection.row["retry_at"])
+                await self.save()
+                self.heat_pump_protection_tripped(self.device, dict(protection.row))
+            raise
+
+    def heat_pump_protection_tripped(self, device, row):
+        """The host tells the household; the base class has no one to tell."""
 
     def ev_raise_held(self, entity, admitted, power_entity=None):
         """Raise the car's current only once the last one is confirmed; reductions apply at once.
@@ -1063,7 +1102,10 @@ class DeviceOperations:
         if held is not None:
             # The relay stays as it was set; report what it is, not what was planned.
             return {**request, **held, "requested_switch_state": self.actuator_state(entity).state}
-        await self.command(entity, request["requested_switch_state"])
+        try:
+            await self.command(entity, request["requested_switch_state"])
+        except HeatPumpProtected as protection:
+            return {**request, "requested_switch_state": "off", **protected_result(protection.row)}
         return {"state": "scheduled", **request}
 
     def check_targets(self, device, targets):
@@ -1206,6 +1248,13 @@ class DeviceOperations:
             curtailed=bool((slot or {}).get('heating_curtailed')))
 
     async def execute_device(self, device, options, slot, *, target_c=None, suspend_heat=False):
+        try:
+            return await self._execute_device(device, options, slot, target_c=target_c, suspend_heat=suspend_heat)
+        except HeatPumpProtected as protection:
+            # Nothing was sent: the unit is off and stays off until the test start.
+            return protected_result(protection.row)
+
+    async def _execute_device(self, device, options, slot, *, target_c=None, suspend_heat=False):
         key = device.removeprefix("device:")
         mapping = options["device_control_mappings"][key]
         selected, _ = self.binding_execution_plan(device, options)

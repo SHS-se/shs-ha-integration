@@ -9,3 +9,5 @@ Native equipment protections remain in the equipment. A running pool may still h
 Restart, source loss, stale plans and faults retain the last setting sent. Switching to Verification stops control at the current settings. An explicit exclusion or manual override can request a baseline handover without an SHS run timer. See [control continuity](control-continuity.md).
 
 Historical implementation: minimum runs were restored on 25 September in both repositories, including a four-hour pool minimum. This retirement reverses that duration requirement without reversing the later control-continuity corrections.
+
+Exception, 16 December 2026: SHS withholds a heat pump's fourth start within an hour. It is a fault breaker, not a run timer. See [heat pump protection](heat-pump-protection.md).
