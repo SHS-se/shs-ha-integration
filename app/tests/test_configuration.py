@@ -98,6 +98,20 @@ class ConfigurationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reopened.options()['grid_export_limit_w'], 13200)
         self.assertEqual(reopened.options()['device_modes'], options['device_modes'])
 
+    async def test_upgrade_gives_each_notification_its_own_phones(self):
+        phones, kept = ['notify.synthetic_phone'], 'notify_phones_heat_pump_protection'
+        for before, after in (({'notification_entities':phones, 'notify_heat_pump_protection':True}, {kept:phones}),
+                              ({'notification_entities':phones}, {kept:phones}),
+                              ({'notification_entities':phones, 'notify_heat_pump_protection':False}, {}),
+                              ({'notify_heat_pump_protection':True}, {})):
+            with self.subTest(before=before):
+                await self.asyncSetUp()
+                await self.app.commit(self.app.revision, {**self.app.options(), **before}, 'one-list')
+                reopened = Configuration(self.root, {'installation':'original'}, self.gateway.install, project=deepcopy)
+                await reopened.load(self.gateway.value, self.credentials)
+                self.assertEqual({key:value for key, value in reopened.options().items() if key.startswith('noti')}, after)
+                self.assertEqual(reopened.options(), self.gateway.options())
+
     async def test_upgrade_retires_manual_maximum_without_changing_modes_or_mapping(self):
         mapping=dict(control_type='switch_schedule',actuator_entity_ids=['switch.pool'],
             power='sensor.pool',maximum_power_w=1234)

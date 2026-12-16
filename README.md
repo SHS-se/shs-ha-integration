@@ -370,9 +370,9 @@ The replacement design has no fixed slot grid energy budgets: additional grid
 energy remains an economic option under real limits. It includes deliberate
 economically useful battery drawdown to leave capacity for intermittent PV peaks,
 with native fast buffering instead of mode changes for every cloud. It adds
-bounded transient sensor degradation and visible control faults. Unplugged but
-planned EV charging is one example of how future notifications could work; only
-[safety alerts](docs/notifications.md) are built, for [heat pump protection](docs/heat-pump-protection.md).
+bounded transient sensor degradation and visible control faults.
+[Notifications](docs/notifications.md) are built for [heat pump protection](docs/heat-pump-protection.md)
+and for a car that is not plugged in before planned charging.
 Desired charging remains independent of current cable/location; actual execution
 and achieved service stay separate. These additions are target work.
 Direct room +/- and charge-by-time API/entity design is deferred to a later

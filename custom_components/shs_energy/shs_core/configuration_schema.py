@@ -58,8 +58,6 @@ def configuration_defaults(latitude: float, longitude: float) -> dict[str, Any]:
     return {
         c.OPT_PLANNING_MODE: c.DEFAULT_PLANNING_MODE,
         c.OPT_AUTOMATIC_SETUP: True,
-        # A safety notice is on until the user turns it off.
-        "notify_heat_pump_protection": True,
         c.OPT_EV_CONTROL_ENABLED: False,
         c.OPT_POOL_CONTROL_ENABLED: False,
         c.OPT_DEVICE_CONTROL_MAPPINGS: {},

@@ -7,21 +7,41 @@ This specifies and implements what that needs, so later notices can use it.
 
 | Question | Answer |
 |---|---|
-| Triggers | One: [heat pump protection](heat-pump-protection.md) trips. Any other trigger needs the user's explicit requirement. |
-| Timing | Immediately, at any hour. Only for something that can damage equipment or the home. |
-| Location | Not used. |
-| Channels | A Home Assistant notification always. A push to each chosen phone, unless that kind of notification is turned off. |
-| Configuration | The app's **Notifications** settings tab: one checkbox with a short explanation for each kind of notification, and one for each phone that has the Home Assistant app. Each kind is on until the user turns it off. No phone is chosen until the user does. |
-| Duplicates | Each event has an identity and is sent once to each phone. A later trip of the same device is a new event. |
-| Delivery | The notice is saved before it is sent. A phone that fails is retried after 1, 5 and then every 15 minutes, across restarts, and dropped after 24 hours. One phone failing does not delay another. |
+| Triggers | Two, described below. Any other trigger needs the user's explicit requirement. |
+| Channels | A push to each phone chosen for that kind of notification. Heat pump protection is also always shown in Home Assistant. |
+| Configuration | The app's **Notifications** settings tab: for each kind a short explanation and one checkbox for each phone that has the Home Assistant app. No phone is chosen until the user does. |
+| Duplicates | Each event has an identity and is sent once to each phone. |
+| Delivery | The notice is saved before it is sent. A phone that fails is retried after 1, 5 and then every 15 minutes, across restarts, and dropped after 24 hours, or earlier when the notice would no longer be useful. One phone failing does not delay another. |
 | Failure | Sending never delays or stops control. |
 
 A notice says what happened, what SHS is doing about it, and what the user can
 do. It is sent from the Home Assistant side (`shs_core/notifications.py`), so it
-does not depend on the app or the website being connected.
+does not depend on the website being connected.
 
-A new kind needs a `notify_<kind>` switch in `shs_core/configuration_fields.py`, with
-its default in `configuration_schema.py`, and posts under the same `<kind>`. The tab
-lists it without further changes.
+A new kind needs a `notify_phones_<kind>` field in `shs_core/configuration_fields.py`
+and posts under the same `<kind>`. The tab lists it without further changes.
 
-The earlier example of an unplugged car with planned charging is not included.
+## Heat pump protection
+
+Sent when [heat pump protection](heat-pump-protection.md) trips. It is sent at once,
+at any hour, because it is about something that can damage equipment. A later trip
+of the same device is a new event.
+
+## Plug in the car
+
+User requirement, 16 December 2026: a reminder when the car is at home, not plugged
+in and planned to charge. It comes in good time, about an hour ahead, and at a time
+when the user is likely to be up: not at 02:00, and 23:00 at the latest.
+
+The plan keeps charging an unplugged car ([plan contract](authoritative-plan-contract.md)).
+The app sends Home Assistant the accepted plan's next charging period, and
+`shs_core/car_plug_reminder.py` checks the car once a minute.
+
+| Question | Answer |
+|---|---|
+| When | One hour before charging starts. If that is 22:30 or later, or before 07:00, at 22:30 that evening. Times are the home's. |
+| Never | Between 23:00 and 07:00. A push still undelivered at 23:00, or when the charging period ends, is dropped. |
+| Car came home late, or the plan changed | As soon as the conditions hold, after the car has been home and unplugged for 10 minutes. From 07:00 this includes charging that should already have begun. |
+| Needs | The car's connection and location. A missing reading sends nothing. |
+| Not sent | When SHS is not controlling the car, when the car is excluded, and while vacation mode is on, because nobody is home to plug it in. |
+| Repeated | Not within 12 hours, unless the car has been plugged in or away in between. |

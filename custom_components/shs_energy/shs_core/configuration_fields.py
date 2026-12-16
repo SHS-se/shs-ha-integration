@@ -441,10 +441,11 @@ def _configuration_sections(*, battery_control_required=False, house_control_req
             "tab": "notifications",
             "title": "Notifications",
             "fields": [
-                # One notify_<kind> switch for each kind of notice (docs/notifications.md).
-                _field("notify_heat_pump_protection", "Heat pump protection", "toggle",
-                       help_text="Sent when SHS stops starting a heat pump because it was started too often in a short time, which can wear it out. It says which heat pump, and when SHS will try again."),
-                _field("notification_entities", "Phones", "entities", domains=("notify",)),
+                # The phones that get each kind of notice: notify_phones_<kind> (docs/notifications.md).
+                _field("notify_phones_heat_pump_protection", "Heat pump protection", "entities", domains=("notify",),
+                       help_text="Sent when SHS stops starting a heat pump because it was started too often in a short time, which can wear it out. It says which heat pump, and when SHS will try again. It always appears in Home Assistant too."),
+                _field("notify_phones_car_plug", "Plug in the car", "entities", domains=("notify",),
+                       help_text="Sent about an hour before SHS plans to charge the car, if the car is at home and not plugged in. If that would be during the night, it is sent at 22:30 the evening before. Never sent between 23:00 and 07:00, or in vacation mode."),
             ],
         },
         {

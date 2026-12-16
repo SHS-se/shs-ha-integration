@@ -763,12 +763,13 @@ class ShsEnergyConfigPanel extends HTMLElement {
       return;
     }
     if (element.dataset.phone) {
-      const chosen = (this._draft.notification_entities || []).filter(id => id !== element.dataset.phone);
-      if (element.checked) chosen.push(element.dataset.phone);
-      this._draft.notification_entities = chosen.length ? chosen.sort() : null;
+      const {phone, notice} = element.dataset;
+      const chosen = (this._draft[notice] || []).filter(id => id !== phone);
+      if (element.checked) chosen.push(phone);
+      this._draft[notice] = chosen.length ? chosen.sort() : null;
       this._notice = "";
       this._render();
-      this.shadowRoot.querySelector(`[data-phone="${CSS.escape(element.dataset.phone)}"]`)?.focus();
+      this.shadowRoot.querySelector(`[data-notice="${CSS.escape(notice)}"][data-phone="${CSS.escape(phone)}"]`)?.focus();
       return;
     }
     if (element.dataset.share) {
@@ -1511,20 +1512,29 @@ class ShsEnergyConfigPanel extends HTMLElement {
   }
 
   _renderNotifications() {
-    const fields = this._data.sections.find(section => section.id === "notifications")?.fields || [];
-    const kinds = fields.filter(field => field.kind === "toggle");
-    const chosen = this._draft.notification_entities || [];
+    const notices = this._data.sections.find(section => section.id === "notifications")?.fields || [];
     const notifiers = this._data.entities.filter(entity => entity.domain === "notify");
-    const known = notifiers.some(entity => entity.phone) ? notifiers.filter(entity => entity.phone || chosen.includes(entity.entity_id)) : notifiers;
-    const phones = [...known, ...chosen.filter(id => !known.some(entity => entity.entity_id === id)).map(id => ({entity_id: id, missing: true}))];
-    const row = (token, attributes, checked, name, help) => `<label class="check-row field" ${token}><input type="checkbox" ${attributes} ${checked ? "checked" : ""}><span><strong>${this._escape(name)}</strong>${help ? `<small>${this._escape(help)}</small>` : ""}</span></label>`;
-    return `<section class="card"><h2>Push notifications</h2><p class="muted">Choose which ones you want on your phone.</p>
-      ${kinds.map(field => row(`data-field-token="configuration::${this._escape(field.key)}"`, `data-field-key="${this._escape(field.key)}" data-scope="configuration" data-device-key=""`, this._draft[field.key] !== false, field.label, field.help)).join("")}
-      <p class="muted">These always appear in Home Assistant too, also when the push is off.</p></section>
-      <section class="card" data-field-token="configuration::notification_entities"><h2>Phones</h2><p class="muted">Choose which phones receive them.</p>
-      ${phones.map(phone => row("", `data-phone="${this._escape(phone.entity_id)}"`, chosen.includes(phone.entity_id), phone.name || phone.entity_id, phone.missing ? "No longer in Home Assistant." : "")).join("")
-        || "<p>No phones found. Install the Home Assistant app on a phone and sign in to this home.</p>"}
-      ${phones.length && !chosen.length ? '<p role="status">No phone is chosen, so no push notifications are sent.</p>' : ""}</section>`;
+    const phones = notifiers.some(entity => entity.phone) ? notifiers.filter(entity => entity.phone) : notifiers;
+    const card = field => {
+      const chosen = this._draft[field.key] || [];
+      const rows = [...phones, ...chosen.filter(id => !phones.some(phone => phone.entity_id === id)).map(id =>
+        notifiers.find(entity => entity.entity_id === id) || {entity_id: id, missing: true})];
+      const token = `configuration::${field.key}`;
+      return `<section class="card" data-field-token="${this._escape(token)}"><fieldset class="notice-phones"><legend><h2>${this._escape(field.label)}</h2></legend><p class="muted">${this._escape(field.help)}</p>
+        ${field.key === "notify_phones_car_plug" ? this._carPlugSetup() : ""}
+        ${rows.map(phone => `<label class="check-row"><input type="checkbox" data-notice="${this._escape(field.key)}" data-phone="${this._escape(phone.entity_id)}" ${chosen.includes(phone.entity_id) ? "checked" : ""}><span><strong>${this._escape(phone.name || phone.entity_id)}</strong>${phone.missing ? "<small>No longer in Home Assistant.</small>" : ""}</span></label>`).join("")
+          || "<p>No phones found. Install the Home Assistant app on a phone and sign in to this home.</p>"}</fieldset></section>`;
+    };
+    return `<p class="muted">Choose which phones get each notification. One with no phone ticked is not sent to any phone.</p>${notices.map(card).join("")}`;
+  }
+
+  _carPlugSetup() {
+    const car = this._data.devices?.find(device => device.key === "$ev" || device.system === "ev");
+    const missing = (car?.system_fields || []).filter(field =>
+      ["ev_connected_entity", "ev_location_entity"].includes(field.key) && !this._draft[field.key]);
+    if (!car) return '<p role="status">SHS has no car to check in this home.</p>';
+    return missing.length ? `<p role="status">SHS cannot send this until it can see where the car is and if it is plugged in.</p>${missing.map(field =>
+      `<button type="button" class="text" data-action="edit-field" data-field-token="${this._escape(this._fieldLocations().find(target => target.field.key === field.key)?.token || "")}">Add ${this._escape(field.label.toLowerCase())}</button>`).join("")}` : "";
   }
 
   _renderSourceReview(deviceMeters) {
@@ -2542,6 +2552,7 @@ class ShsEnergyConfigPanel extends HTMLElement {
       .schedule-device h2 { font-size:17px; }
       .schedule-device .choices { margin:6px 0; padding:2px 0; }
       .choice-row { display:grid; grid-template-columns:1fr auto; gap:8px; padding:10px 0; }
+      .notice-phones { border:0; margin:0; padding:0; min-width:0; } .notice-phones legend { padding:0; }
       .check-row { display:grid; grid-template-columns:24px 1fr; gap:12px; align-items:start; padding:12px 0; cursor:pointer; }
       .check-row input { width:22px; height:22px; min-height:0; margin:0; padding:0; accent-color:var(--primary-color); }
       .check-row input:focus-visible { outline:3px solid var(--primary-color); outline-offset:3px; }

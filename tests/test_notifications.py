@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import test_gateway_metadata as metadata
 from test_controller import Store
-from shs_core.configuration_schema import OPTION_FIELDS, normalise_field_value, resolve_configuration
+from shs_core.configuration_schema import OPTION_FIELDS, normalise_field_value
 from shs_core.native_configuration import native_options
 from shs_core.notifications import Notifications, phones
 
@@ -82,31 +82,32 @@ class NotificationTests(IsolatedAsyncioTestCase):
         self.alerts.close()
         await asyncio.wait_for(task, 1)
 
-    async def test_phones_are_chosen_in_settings_and_reach_home_assistant(self):
-        field = OPTION_FIELDS['notification_entities']
+    async def test_a_notice_that_is_no_longer_useful_is_dropped(self):
+        self.unreachable = {'notify.one'}
+        await self.alerts.post('car_plug', 'car-1', 'car_plug', 'Title', 'Message',
+                               until=self.clock + timedelta(minutes=3), shown=False)
+        self.assertEqual(await self.alerts.deliver(), 60)
+        self.assertEqual((self.shown, [row[0] for row in self.pushed]), ([], ['notify.two']))
+        self.unreachable, self.clock = set(), self.clock + timedelta(minutes=3)
+        with self.assertLogs('shs_core.notifications', 'WARNING'):
+            self.assertIsNone(await self.alerts.deliver())
+        self.assertEqual(len(self.pushed), 1)
+
+    async def test_each_notification_has_its_own_phones(self):
+        kinds = [key for key in OPTION_FIELDS if key.startswith('notify_')]
+        self.assertEqual(kinds, ['notify_phones_heat_pump_protection', 'notify_phones_car_plug'])
         read = lambda entity:{'state':'unknown', 'attributes':{}} if entity in (*PHONES, 'light.lamp') else None
-        self.assertEqual(normalise_field_value(read, field, PHONES, context='Settings'), PHONES)
-        self.assertIsNone(normalise_field_value(read, field, [], context='Settings'))
-        with self.assertRaises(ValueError):
-            normalise_field_value(read, field, ['light.lamp'], context='Settings')
-        self.assertEqual(native_options({'notification_entities':PHONES, 'other':1}), {'notification_entities':PHONES})
-
-    async def test_a_notification_turned_off_is_not_pushed_but_still_shown(self):
-        options = {'notification_entities':PHONES}
-        self.assertEqual(phones(options, 'heat_pump_protection'), PHONES, 'On until it is turned off')
-        self.assertEqual(phones({}, 'heat_pump_protection'), [])
-        options['notify_heat_pump_protection'] = False
-        self.assertEqual(native_options(options), options)
-        self.phones = phones(options, 'heat_pump_protection')
-        await self.post()
-        self.assertIsNone(await self.alerts.deliver())
-        self.assertEqual((len(self.shown), self.pushed), (1, []))
-
-    def test_each_switch_in_settings_belongs_to_a_notice_and_starts_on(self):
-        switches = [key for key in OPTION_FIELDS if key.startswith('notify_')]
-        self.assertEqual(switches, ['notify_heat_pump_protection'])
-        self.assertIs(resolve_configuration({}, 59, 18)['notify_heat_pump_protection'], True)
-        self.assertIs(resolve_configuration({'notify_heat_pump_protection':False}, 59, 18)['notify_heat_pump_protection'], False)
+        for key in kinds:
+            field = OPTION_FIELDS[key]
+            self.assertEqual(normalise_field_value(read, field, PHONES, context='Settings'), PHONES)
+            self.assertIsNone(normalise_field_value(read, field, [], context='Settings'))
+            with self.assertRaises(ValueError):
+                normalise_field_value(read, field, ['light.lamp'], context='Settings')
+        options = {'notify_phones_heat_pump_protection':['notify.one'], 'notify_phones_car_plug':None}
+        self.assertEqual(native_options({**options, 'other':1}), options)
+        self.assertEqual(phones(options, 'heat_pump_protection'), ['notify.one'])
+        self.assertEqual(phones(options, 'car_plug'), [])
+        self.assertEqual(phones({}, 'car_plug'), [], 'No phone gets anything until it is chosen')
 
 
 class HeatPumpAlertTests(IsolatedAsyncioTestCase):

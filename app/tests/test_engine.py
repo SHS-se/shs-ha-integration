@@ -2,7 +2,7 @@
 import asyncio
 from copy import deepcopy
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import sys
@@ -1176,6 +1176,26 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([row['planned_room_target_c'] for row in rows],[21.4,21.4])
         self.assertEqual([row['scheduled_floor_c'] for row in rows],[18,18])
         self.assertEqual([row['scheduled_heating'] for row in rows],[True,False])
+
+    async def test_the_next_planned_car_charge_reaches_home_assistant(self):
+        engine = self.engine()
+        await engine.load()
+        await engine.activate()
+        now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+        start = now - timedelta(minutes=now.minute % 15)
+        slots = [dict(start=(start + timedelta(minutes=15 * index)).isoformat(), ev_target_current_a=10 if index in (4, 5) else 0)
+                 for index in range(8)]
+        plan = {'plans':{'priority':{'slots':slots}}}
+        with patch.object(engine.household, 'binding_plan_for', return_value=(plan, slots[0])):
+            await engine.project()
+        self.assertEqual(self.service.projection['car_charge'], dict(start=slots[4]['start'], end=slots[6]['start']))
+        with patch.object(engine.household, 'binding_plan_for', return_value=(plan, None)):
+            await engine.project()
+        self.assertIsNone(self.service.projection['car_charge'], 'A plan that may not be followed announces nothing')
+        with patch.object(engine.household, 'binding_plan_for', return_value=(plan, slots[0])), \
+             patch('shs_app.engine.next_charge', side_effect=KeyError('start')), self.assertLogs('shs_app.engine', 'ERROR'):
+            await engine.project()
+        self.assertIsNone(self.service.projection['car_charge'], 'The projection itself is never lost')
 
     async def test_pool_projects_separate_heater_and_pump_meter_readings(self):
         from unittest.mock import AsyncMock

@@ -65,8 +65,12 @@ class Configuration:
             mapping.pop('max_inhibit_slots', None)
             mapping.pop('running_power_w', None)
             mapping.pop('maximum_power_w', None)
+        # One phone list for every kind of notice became one list for each kind.
+        chosen = cleaned.pop('notification_entities', None)
+        if cleaned.pop('notify_heat_pump_protection', True) and chosen:
+            cleaned.setdefault('notify_phones_heat_pump_protection', chosen)
         if cleaned != self.options():
-            await self.commit(self.revision, cleaned, 'retire-obsolete-planning-fields-v4')
+            await self.commit(self.revision, cleaned, 'retire-obsolete-planning-fields-v5')
 
     async def _apply(self):
         desired = self.data

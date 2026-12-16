@@ -28,6 +28,7 @@ PHYSICAL_RECORDS = frozenset({
     'execution_configuration', 'entity_catalogue', 'source_admission',
     'house_import_limit', 'grid_capacity', 'power_peaks', 'heating_overrides',
     'run_progress', 'ev_charge_override', 'ev_readiness', 'vacation', 'notifications',
+    'car_plug_reminder',
 })
 _LOGGER = logging.getLogger(__name__)
 _PACKED_TABLES = {

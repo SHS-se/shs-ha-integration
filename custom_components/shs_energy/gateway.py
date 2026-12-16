@@ -63,6 +63,8 @@ from .shs_core import run_priority
 from .shs_core.run_priority import valid_run
 from .shs_core.heat_pump_protection import explain, ramping, withheld_until
 from .shs_core.notifications import Notifications, phones
+from .shs_core.car_plug_reminder import KIND as CAR_PLUG, CarPlugReminder
+from .shs_core.vacation import vacation_active
 from math import isfinite
 
 _LOGGER = logging.getLogger(__name__)
@@ -2519,6 +2521,11 @@ async def open_gateway(hass, entry):
                 {'entity_id':entity, 'title':title, 'message':message}, blocking=True)
     service.notifications = Notifications(GatewayRecord(stream, 'notifications'),
         targets=lambda kind:phones(source.options(), kind), show=show_alert, push=push_alert)
+    service.car_plug_reminder = CarPlugReminder(GatewayRecord(stream, 'car_plug_reminder'),
+        read=lambda entity:state.state if (state:=hass.states.get(entity)) else None, options=source.options,
+        charge=lambda:(service.projection or {}).get('car_charge'), zone=lambda:ZoneInfo(hass.config.time_zone),
+        on_vacation=lambda now:vacation_active(service.vacation.value, now),
+        wanted=lambda:bool(phones(source.options(), CAR_PLUG)), post=service.notifications.post)
     source.service = service
     source.configuration = ExecutionConfiguration(GatewayRecord(stream,'execution_configuration'),
         source.invalidate, source.capture_configuration)
@@ -2549,6 +2556,7 @@ async def open_gateway(hass, entry):
         await service.ev_override.load()
         await service.vacation.load()
         await service.notifications.load()
+        await service.car_plug_reminder.load()
         admission = await stream.call('load_record','source_admission')
         if admission is not None:
             source.install_bindings(admission)
@@ -2563,10 +2571,12 @@ async def open_gateway(hass, entry):
         await source.capture_configuration()
         entry.async_create_background_task(hass, source.learn_device_draws(), name='shs_device_draw')
         entry.async_create_background_task(hass, service.notifications.run(), name='shs_notifications')
+        entry.async_create_background_task(hass, service.car_plug_reminder.run(), name='shs_car_plug_reminder')
     except BaseException:
         service.heating.close()
         service.vacation.close()
         service.notifications.close()
+        service.car_plug_reminder.close()
         await stream.close()
         await hass.async_add_executor_job(journal.close)
         raise

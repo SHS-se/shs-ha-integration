@@ -1,4 +1,4 @@
-"""Safety notices to the household (docs/notifications.md).
+"""Notices to the household (docs/notifications.md).
 
 A notice is saved before it is sent and kept until every chosen phone has it,
 so a restart or an unreachable push service delays it but does not lose it.
@@ -22,8 +22,8 @@ def utcnow():
 
 
 def phones(options, kind):
-    """The phones this kind of notice is pushed to: those chosen, unless the user turned the kind off."""
-    return list(options.get('notification_entities') or ()) if options.get(f'notify_{kind}', True) else []
+    """The phones the user chose for this kind of notice."""
+    return list(options.get(f'notify_phones_{kind}') or ())
 
 
 class Notifications:
@@ -44,15 +44,21 @@ class Notifications:
         if saved is not None:
             self.value = saved
 
-    async def post(self, kind, identity, key, title, message):
-        """Save one event and send it. An event already announced is ignored."""
+    async def post(self, kind, identity, key, title, message, *, until=None, shown=True):
+        """Save one event and send it. An event already announced is ignored.
+
+        After `until` the notice is no longer useful and is dropped unsent.
+        `shown` also puts it in Home Assistant.
+        """
         async with self.lock:
             if self.closed or identity in self.value['seen']:
                 return False
             new = deepcopy(self.value)
             new['seen'] = [*new['seen'], identity][-REMEMBERED:]
             new['pending'].append(dict(id=identity, key=key, title=title, message=message, at=self.now().isoformat(),
-                                       targets=['', *self.targets(kind)], attempts=0, next_at=self.now().isoformat()))
+                                       until=until.isoformat() if until else None,
+                                       targets=[*([''] if shown else []), *self.targets(kind)],
+                                       attempts=0, next_at=self.now().isoformat()))
             await self.store.async_save(new)
             self.value = new
         self.wake.set()
@@ -63,6 +69,9 @@ class Notifications:
         async with self.lock:
             now, pending = self.now(), []
             for notice in deepcopy(self.value['pending']):
+                if notice.get('until') and now >= datetime.fromisoformat(notice['until']):
+                    _LOGGER.warning('Notification was not delivered in time and is dropped: %s', notice['title'])
+                    continue
                 if now < datetime.fromisoformat(notice['next_at']):
                     pending.append(notice)
                     continue
@@ -74,12 +83,12 @@ class Notifications:
                         else:
                             await self.show(notice['key'], notice['title'], notice['message'])
                     except Exception as error:
-                        _LOGGER.warning('Safety alert could not be sent to %s: %s', target or 'Home Assistant', error)
+                        _LOGGER.warning('Notification could not be sent to %s: %s', target or 'Home Assistant', error)
                         left.append(target)
                 if not left:
                     continue
                 if now - datetime.fromisoformat(notice['at']) >= GIVE_UP:
-                    _LOGGER.error('Safety alert was not delivered to %s within 24 hours: %s',
+                    _LOGGER.error('Notification was not delivered to %s within 24 hours: %s',
                                   ', '.join(target or 'Home Assistant' for target in left), notice['message'])
                     continue
                 wait = RETRY_MINUTES[min(notice['attempts'], len(RETRY_MINUTES) - 1)]
@@ -100,7 +109,7 @@ class Notifications:
             try:
                 wait = await self.deliver()
             except Exception:
-                _LOGGER.exception('Safety alerts could not be processed; control continues')
+                _LOGGER.exception('Notifications could not be processed; control continues')
                 wait = 60
             try:
                 await asyncio.wait_for(self.wake.wait(), wait)
