@@ -1,4 +1,6 @@
 """Receipt replay adapts historical accounting to a newly resumed live host."""
+from contextlib import nullcontext
+
 from shs_core.battery_runtime import BatteryRuntime, ACCOUNTING_REUSE_MS
 from shs_core.runtime_json import Records
 from shs_core.home_runtime import TRACE_RETENTION_MS, Tick
@@ -92,7 +94,12 @@ class AppBatteryRuntime(BatteryRuntime):
                 and self._accounting_ready_at is not None
                 and 0 <= self.now()-self._accounting_ready_at < ACCOUNTING_REUSE_MS):
             return cached[1], cached[2]
-        value = super()._accounting(account, include_evidence)
+        # Objectives, balance and recent receipts describe the same account.
+        # Share the reader for this synchronous refresh only. A later refresh
+        # must see any corrections committed since then.
+        evidence = getattr(account, '_evidence', None)
+        with evidence.database.snapshot() if evidence is not None and not include_evidence else nullcontext():
+            value = super()._accounting(account, include_evidence)
         if not include_evidence:
             # The result retains its actual sampled time. Its reuse period starts
             # when calculation finishes, so a slow read can still be shared by

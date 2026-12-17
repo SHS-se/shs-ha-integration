@@ -1080,6 +1080,13 @@ def storage_ratios(account, since_ms, at_ms):
     stored/terminal; discharging is terminal/stored. Energies are summed, so
     state-of-charge resolution averages out rather than biasing the ratio.
     """
+    if '_evidence' in account.__dict__:
+        with account._evidence.storage_ratio_snapshot():
+            return _storage_ratios(account, since_ms, at_ms)
+    return _storage_ratios(account, since_ms, at_ms)
+
+
+def _storage_ratios(account, since_ms, at_ms):
     quarter = 900000
     boundaries = range(-(-since_ms // quarter) * quarter, at_ms + 1, quarter)
     rows = account.observations

@@ -153,7 +153,10 @@ class IndexedTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ex.storage_ratios(indexed,0,len(quarters)*QUARTER),expected)
         reopened=IndexedStorage(self.path,asyncio.to_thread,ObservationMirror())
         _,state=await reopened.load()
-        self.assertEqual(ex.storage_ratios(state.account,0,len(quarters)*QUARTER),expected)
+        with patch('shs_app.indexed_evidence.sqlite3.connect', wraps=sqlite3.connect) as connections:
+            self.assertEqual(ex.storage_ratios(state.account,0,len(quarters)*QUARTER),expected)
+        self.assertEqual(connections.call_count, 1)
+        self.assertIsNone(reopened.evidence.reader.get())
 
     async def test_at_or_before_keeps_arrival_order_with_out_of_order_times(self):
         account=self.account
@@ -207,6 +210,23 @@ class IndexedTests(unittest.IsolatedAsyncioTestCase):
         _,state=await reopened.load()
         self.assertIsInstance(state.account.meters,EvidenceRows)
         self.assertEqual(state.account.meters,tuple(self.store._session.account.meters))
+
+    async def test_short_historical_windows_keep_their_own_neighbours_and_streams(self):
+        reference, indexed = ex.Account(), self.account
+        for at, total, epoch in ((10, 0, 'a'), (20, 40, 'a'), (20, 50, 'a'),
+                                 (30, 60, 'a'), (40, 0, 'b'), (50, 20, 'b')):
+            reference = meter(reference, 'charge', at, total, epoch)
+            indexed = meter(indexed, 'charge', at, total, epoch)
+        await self.save(indexed)
+        newer = meter(indexed, 'charge', 20, 55, 'a')
+        newer = meter(newer, 'charge', 25, 58, 'a')
+        await self.save(meter(newer, 'discharge', 10, 0))
+        for start, end in ((0, 5), (0, 15), (12, 19), (20, 30), (21, 29),
+                           (29, 41), (31, 39), (40, 50), (45, 55), (55, 60)):
+            for direction in ('charge', 'discharge'):
+                self.assertEqual(indexed.meter_index.measure(direction, start, end),
+                                 reference.meter_index.measure(direction, start, end),
+                                 (direction, start, end))
 
     async def test_objective_feedback_late_corrections_observations_and_reconciliation_match(self):
         reference=ex.Account();indexed=self.account
@@ -310,6 +330,23 @@ class IndexedTests(unittest.IsolatedAsyncioTestCase):
             rows,count=account._evidence.live_objectives(account,QUARTER)
         self.assertEqual(connections.call_count,1)
         self.assertGreater(count,0)
+
+    async def test_live_display_uses_one_reader_for_balance_and_objectives(self):
+        from test_battery_runtime import Rig
+        from shs_app.runtime import AppBatteryRuntime
+        rig = Rig()
+        runtime = AppBatteryRuntime(rig.coordinator, rig.controller, self.store, lambda: QUARTER)
+        account = self.account
+        for direction in ('charge', 'discharge'):
+            account = meter(account, direction, 0, 0)
+        account = ex.admit_plan(account, contract(), 0, ex.StateObservation(0, 5000000, 'soc'))
+        await self.save(account)
+        expected = ex.live_feedback(account, QUARTER)
+        with patch('shs_app.indexed_evidence.sqlite3.connect', wraps=sqlite3.connect) as connections:
+            self.assertEqual(runtime._accounting(account, False), (QUARTER, expected))
+            self.assertEqual(runtime._accounting(account, False), (QUARTER, expected))
+            self.assertEqual(connections.call_count, 1)
+        self.assertIsNone(self.store.evidence.reader.get())
 
     async def test_boundary_reuse_is_scoped_to_snapshot_and_preserves_late_corrections(self):
         indexed=self.account;reference=ex.Account()

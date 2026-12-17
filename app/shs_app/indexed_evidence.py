@@ -66,7 +66,7 @@ class EvidenceDatabase:
                              for metric in ('calls','failures','wall_ms','cpu_ms','max_wall_ms')})
 
     @contextmanager
-    def snapshot(self):
+    def snapshot(self, *, reuse_boundaries=True):
         existing=self.reader.get()
         if existing is not None:
             yield existing
@@ -74,7 +74,7 @@ class EvidenceDatabase:
         with closing(sqlite3.connect(self.path.resolve().as_uri()+'?mode=ro',uri=True)) as db:
             db.execute('BEGIN')
             token=self.reader.set(db)
-            boundaries=self.boundaries.set({})
+            boundaries=self.boundaries.set({} if reuse_boundaries else None)
             try:yield db
             finally:
                 self.boundaries.reset(boundaries)
@@ -89,6 +89,8 @@ class EvidenceDatabase:
             end=min(end,(bucket+1)*BUCKET_MS)
         key=(stream,bucket,start,end)
         cache=self.boundaries.get()
+        if cache is None:
+            return db.execute(BOUNDARY_EDGES,dict(stream=stream,bucket=bucket,start=start,end=end)).fetchone()
         if key not in cache:
             cache[key]=db.execute(BOUNDARY_EDGES,dict(stream=stream,bucket=bucket,start=start,end=end)).fetchone()
         return cache[key]
@@ -261,14 +263,28 @@ class IndexedMeters(ex.MeterIndex):
 
     def _historical(self,db,stream,start,end):
         self.rows.database.metrics['historical_meter_queries']+=1
-        query='''WITH ranked AS (SELECT *,row_number() OVER (PARTITION BY source_at_ms ORDER BY receipt DESC) AS rn FROM meters WHERE stream=? AND ordinal<?),
-        knots AS (SELECT source_at_ms AS t,total_mwh AS v,epoch AS e FROM ranked WHERE rn=1),
-        edges AS (SELECT t,v,e,lag(t) OVER (ORDER BY t) AS pt,lag(v) OVER (ORDER BY t) AS pv,lag(e) OVER (ORDER BY t) AS pe FROM knots)
-        SELECT pt,t,CASE WHEN e=pe AND v>=pv THEN v-pv ELSE 0 END,CASE WHEN e=pe AND v>=pv THEN 0 ELSE 1 END FROM edges WHERE pt<? AND t>?'''
+        # Include the knots bracketing both ends, even when there are no
+        # readings inside the interval. Every seek uses this view's ordinal
+        # prefix so later corrections cannot change an earlier account.
+        params=dict(stream=stream,prefix=len(self.rows),start=start,end=end)
+        source='FROM meters WHERE stream=:stream AND ordinal<:prefix'
+        first=db.execute('SELECT min(source_at_ms) '+source,params).fetchone()[0]
+        last=db.execute('SELECT max(source_at_ms) '+source,params).fetchone()[0]
+        query=f'''WITH ranked AS (
+          SELECT source_at_ms AS t,total_mwh AS v,epoch AS e,
+            row_number() OVER (PARTITION BY source_at_ms ORDER BY receipt DESC) AS rn
+          {source} AND source_at_ms BETWEEN
+            coalesce((SELECT max(source_at_ms) {source} AND source_at_ms<=:start),:start)
+            AND coalesce((SELECT min(source_at_ms) {source} AND source_at_ms>=:end),:end)
+        ), edges AS (
+          SELECT t,v,e,lag(t) OVER (ORDER BY t) AS pt,lag(v) OVER (ORDER BY t) AS pv,
+            lag(e) OVER (ORDER BY t) AS pe FROM ranked WHERE rn=1
+        )
+        SELECT pt,t,CASE WHEN e=pe AND v>=pv THEN v-pv ELSE 0 END,
+          CASE WHEN e=pe AND v>=pv THEN 0 ELSE 1 END FROM edges WHERE pt<:end AND t>:start'''
         low=high=unknown=0
-        for row in db.execute(query,(stream,len(self.rows),end,start)):
+        for row in db.execute(query,params):
             a,b,c=contribution(row,start,end);low+=a;high+=b;unknown+=c
-        first,last=db.execute('SELECT min(source_at_ms),max(source_at_ms) FROM meters WHERE stream=? AND ordinal<?',(stream,len(self.rows))).fetchone()
         return low,high,unknown,first,last
 
     def measure(self,direction,start,end):
@@ -276,9 +292,14 @@ class IndexedMeters(ex.MeterIndex):
         if end==start:return ex.Bounds(0,0)
         def measure(db):
             current,pending=self._prefix(db)
-            streams={r[0] for r in db.execute('SELECT DISTINCT stream FROM meter_bindings WHERE direction=?',(direction,))}
+            # A stream's direction is immutable. Exclude streams first
+            # recorded after this view without scanning the entire prefix.
             if len(self.rows)<current:
-                streams={r[0] for r in db.execute('SELECT DISTINCT stream FROM meters WHERE direction=? AND ordinal<?',(direction,len(self.rows)))}
+                streams={r[0] for r in db.execute('''SELECT DISTINCT stream FROM meter_bindings b
+                    WHERE direction=? AND EXISTS (SELECT 1 FROM meters m
+                    WHERE m.stream=b.stream AND m.ordinal<?)''',(direction,len(self.rows)))}
+            else:
+                streams={r[0] for r in db.execute('SELECT DISTINCT stream FROM meter_bindings WHERE direction=?',(direction,))}
             streams.update(r.stream for r in pending if r.direction==direction)
             if not streams:return ex.Bounds(0,None)
             result=ex.Bounds(0,0)
@@ -319,6 +340,11 @@ class IndexedMeters(ex.MeterIndex):
 
 class AccountEvidence:
     def __init__(self,database,rows):self.database,self.rows=database,rows
+
+    def storage_ratio_snapshot(self):
+        # One reader for up to 30 days of consecutive quarters. Each span is
+        # visited once, so retaining every partial-hour sum would waste memory.
+        return self.database.snapshot(reuse_boundaries=False)
 
     def storage_regimes(self):
         """Read only compact calibration terms, without hydrating old plans."""
