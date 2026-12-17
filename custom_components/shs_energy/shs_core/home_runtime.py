@@ -823,12 +823,17 @@ def _transition_failure(job, now, limits, reason, *, unsupported=False):
     return TransitionFailure(job.key, job.attempt, None if unsupported else now + delay, reason)
 
 
+# The connection or the process ended during preparation. Nothing was sent, and
+# it says nothing about the equipment: the next session prepares it again.
+TRANSITION_INTERRUPTED = "transition_interrupted"
+
+
 def resumed_transition_work(group, now, limits):
     work = group.transition_work
     if isinstance(work, TransitionJob):
         # The old host and its worker are gone. Pace the retry from recovery,
         # not from the lifetime of the interrupted worker's input evidence.
-        return _transition_failure(work, now, limits, "transition_interrupted")
+        return _transition_failure(work, now, limits, TRANSITION_INTERRUPTED)
     return work
 
 

@@ -90,7 +90,7 @@ class LoopbackSocket:
             if connecting:result['contract'] = offer('companion')
             reply = dict(success=True,result=result)
         except (ValueError,KeyError,TypeError,RuntimeError) as error:
-            stale = self.peer.closed or self.peer.service.connection is not self.peer
+            stale = self.peer.closed or self.peer.service.closed or self.peer.service.connection is not self.peer
             reply = dict(success=False,error=dict(code='shs_gateway_stale' if stale else
                 'shs_gateway_configuration_pending' if isinstance(error, ConfigurationPending) else
                 'shs_gateway_admission' if isinstance(error, AdmissionPending) else 'shs_gateway_rejected',message=str(error)))
@@ -1414,7 +1414,7 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         native.send = send
         return rig
 
-    async def remote_battery(self, rig):
+    async def remote_battery(self, rig, *, resume=False):
         """The real multiplexed client and remote writer over HA's result envelope."""
         from shs_app.gateway_client import GatewayClient
         from shs_app.physical_ports import RemoteBattery
@@ -1424,10 +1424,13 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
             paired_release={'app_version':'app'})
         self.addAsyncCleanup(client.close)
         await client.connect()
-        proof = (await client.call('reconcile',dict(checkpoint_sha256='a'*64)))['reconciliation']['proof']
         page = await client.call('receipts',dict(after=0,limit=256))
         await client.call('ack_delivery',dict(through=page['through']))
-        await client.call('activate',dict(activation_id='battery-test',proof=proof))
+        reconciliation = (await client.call('reconcile',dict(checkpoint_sha256='a'*64)))['reconciliation']
+        if resume:
+            await client.call('resume',dict(reconciliation_id=reconciliation['id']))
+        else:
+            await client.call('activate',dict(activation_id='battery-test',proof=reconciliation['proof']))
         writer = RemoteBattery(client,rig.runtime,lambda:rig.now,context=self.service.context)
         writer.enabled = True
         rig.coordinator.battery_writer = writer
@@ -1636,6 +1639,149 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         rig.options['device_modes']['$battery'] = 'monitoring'
         await self.service.battery.maintain_obligation()
         self.assertEqual(rig.rows['select.mode']['state'],'Maximum Self Consumption')
+
+    async def commanded_battery(self):
+        """A battery SHS is already controlling, with no execution evidence yet."""
+        rig = self.battery_rig()
+        socket,client,writer = await self.remote_battery(rig)
+        await rig.runtime.open()
+        await rig.runtime.refresh()
+        await asyncio.wait_for(rig.runtime.host.idle(),2)
+        await rig.advance(5000)
+        self.assertEqual(rig.rows['select.mode']['state'],'Command Charging (PV First)',str(rig.runtime.snapshot()))
+        self.assertEqual(self.battery_faults(rig),[])
+        return rig,socket,client
+
+    def battery_faults(self, rig):
+        queued = [row[2] for row in rig.runtime._execution_observations]
+        return [row for row in [*(row[3] for row in rig.execution_observations),*queued]
+                if row is not None and row['status'] == 'faulted']
+
+    def interrupted_send(self, rig, *, written):
+        """HA has started the next native write; it lands or fails on release."""
+        native = self.service.physical.native_executor
+        write,entered,release = native.send,asyncio.Event(),asyncio.Event()
+        self.addCleanup(release.set)
+        async def send(*args):
+            entered.set()
+            await release.wait()
+            if not written:
+                raise ConnectionError('synthetic battery integration stopped first')
+            await write(*args)
+        native.send = send
+        self.addCleanup(setattr,native,'send',write)
+        rig.rows['number.charge']['state'] = '1.0'  # A correction is due.
+        return write,entered,release
+
+    async def reconnected(self, rig):
+        """The app rebuilds its battery runtime from disk for each HA session."""
+        from shs_core.battery_runtime import BatteryRuntime
+        await rig.runtime.close(release=False)
+        rig.now += 150000
+        rig.runtime = BatteryRuntime(rig.coordinator,rig.controller,rig.store,lambda:rig.now)
+        self.service.battery.fence._now_ms = lambda:rig.now
+        session = await self.remote_battery(rig,resume=True)
+        await rig.runtime.open()
+        return session
+
+    async def lose_connection_during_send(self, *, written):
+        rig,socket,client = await self.commanded_battery()
+        write,entered,release = self.interrupted_send(rig,written=written)
+        rig.now += 5000
+        await rig.runtime.refresh()
+        await asyncio.wait_for(entered.wait(),2)
+        await client.close()
+        await asyncio.wait_for(rig.runtime.host.idle(),2)
+        release.set()
+        await asyncio.gather(*socket.work)
+        self.service.physical.native_executor.send = write
+        self.native_calls.clear()
+        return rig,write
+
+    async def test_connection_lost_during_a_written_battery_command_is_not_a_battery_fault(self):
+        # 17 December 2026: HA restarted while a discharge limit was being sent.
+        # The app reported battery_command_failed, so the next plan left the
+        # battery idle throughout and SHS put it in Standby until a second plan.
+        rig,_ = await self.lose_connection_during_send(written=True)
+        self.assertEqual(self.battery_faults(rig),[])
+        await self.reconnected(rig)
+        for _ in range(4):
+            await rig.advance(5000)
+        self.assertEqual(self.battery_faults(rig),[])
+        self.assertEqual(rig.runtime.host.state.groups[0].status,'adopted',str(rig.runtime.snapshot()))
+        self.assertEqual(float(rig.rows['number.charge']['state']),1.899)
+        self.assertEqual(self.native_calls,[])  # The readings already show it landed.
+
+    async def test_connection_lost_before_a_battery_write_lands_sends_it_again(self):
+        rig,_ = await self.lose_connection_during_send(written=False)
+        self.assertEqual(self.battery_faults(rig),[])
+        self.assertEqual(float(rig.rows['number.charge']['state']),1.0)
+        await self.reconnected(rig)
+        for _ in range(4):
+            await rig.advance(5000)
+        self.assertEqual(self.battery_faults(rig),[])
+        self.assertEqual(rig.runtime.host.state.groups[0].status,'adopted',str(rig.runtime.snapshot()))
+        self.assertEqual(float(rig.rows['number.charge']['state']),1.899)
+        # Only the lost limit is sent. The battery is never moved to another mode.
+        self.assertEqual([call[2]['entity_id'] for call in self.native_calls],['number.charge'])
+
+    async def test_connection_lost_while_preparing_a_battery_command_is_not_a_battery_fault(self):
+        rig,socket,client = await self.commanded_battery()
+        socket.hold('battery_route')
+        rig.rows['number.charge']['state'] = '1.0'
+        rig.now += 5000
+        await rig.runtime.refresh()
+        async with asyncio.timeout(2):
+            while not client.pending:
+                await asyncio.sleep(.001)
+        await client.close()
+        await asyncio.wait_for(rig.runtime.host.idle(),2)
+        self.assertEqual(self.battery_faults(rig),[])
+        for task in tuple(socket.work):task.cancel()
+
+        await self.reconnected(rig)
+        rig.runtime._report('home','An unrelated notice before the retry is due')
+        self.assertEqual(self.battery_faults(rig),[])
+        for _ in range(4):
+            await rig.advance(5000)
+        self.assertEqual(self.battery_faults(rig),[])
+        self.assertEqual(float(rig.rows['number.charge']['state']),1.899,str(rig.runtime.snapshot()))
+        self.assertEqual(rig.rows['select.mode']['state'],'Command Charging (PV First)')
+
+    async def test_write_that_fails_because_ha_is_stopping_is_not_a_battery_fault(self):
+        # HA stops its integrations together: the battery's own integration can
+        # refuse the write before the app's socket closes.
+        rig,socket,client = await self.commanded_battery()
+        native = self.service.physical.native_executor
+        async def send(*args):
+            self.service.closed = True
+            self.service.revoke()
+            raise ConnectionError('synthetic battery integration is unloading')
+        native.send = send
+        rig.rows['number.charge']['state'] = '1.0'
+        rig.now += 5000
+        await rig.runtime.refresh()
+        await asyncio.wait_for(rig.runtime.host.idle(),2)
+        self.assertEqual(self.battery_faults(rig),[])
+
+    async def refuse_battery_writes(self, rig):
+        async def refused(*args):raise ConnectionError('synthetic battery refuses the write')
+        self.service.physical.native_executor.send = refused
+        rig.rows['number.charge']['state'] = '1.0'
+        for _ in range(3):
+            await rig.advance(5000)
+
+    async def test_battery_command_that_fails_while_connected_is_still_a_fault(self):
+        rig,socket,client = await self.commanded_battery()
+        await self.refuse_battery_writes(rig)
+        self.assertIn({'status':'faulted','cause':'battery_command_failed'},self.battery_faults(rig))
+
+    async def test_battery_command_that_fails_after_reconnecting_is_still_a_fault(self):
+        rig,_ = await self.lose_connection_during_send(written=False)
+        await self.reconnected(rig)
+        self.assertEqual(self.battery_faults(rig),[])
+        await self.refuse_battery_writes(rig)
+        self.assertIn({'status':'faulted','cause':'battery_command_failed'},self.battery_faults(rig))
 
     async def test_verification_ends_battery_control_without_gateway_writes(self):
         rig = self.battery_rig()

@@ -321,7 +321,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         r.coordinator.run_summary = lambda device, options: {'kind': 'charge', 'id': 'c', 'windows': [[0, 900000, 2000, 4000, 0]]}
         capacity = {'external_import_w': 12000, 'import_limit_w': 15000, 'native_load_bounds': {},
                     'observed_house_w': 1000, 'grid_charge_hold': False}
-        r.runtime.physical = SimpleNamespace(import_capacity=AsyncMock(return_value=capacity))
+        r.runtime.physical = SimpleNamespace(connected=True, import_capacity=AsyncMock(return_value=capacity))
         await r.start()
         r.rows['sensor.grid']['state'] = '16000'
         for _ in range(3):

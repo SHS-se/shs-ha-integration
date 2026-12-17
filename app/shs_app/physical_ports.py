@@ -105,6 +105,11 @@ class RemoteBattery:
             await self.gateway.call('battery_cover', {'offer':offer, 'context':context, 'grant':encode_value(grant)})
             self.cover = publication
 
+    @property
+    def connected(self):
+        """This HA session is still the one that carries battery commands."""
+        return bool(self.enabled and self.gateway.connected)
+
     def is_current(self, grant, identity):
         return bool(self.enabled and self.gateway.connected and grant and grant == self.grant and identity
             and (grant.owner_id, grant.config_revision, grant.control_surface_revision) ==

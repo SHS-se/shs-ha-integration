@@ -26,10 +26,17 @@ class SourceErrorTests(unittest.IsolatedAsyncioTestCase):
                            (ConfigurationPending('Device intention belongs to an older configuration or policy'),
                             'shs_gateway_configuration_pending')):
             connection=Mock();peer=SimpleNamespace(request=AsyncMock(side_effect=error),closed=False)
-            peer.service=SimpleNamespace(connection=peer)
+            peer.service=SimpleNamespace(connection=peer,closed=False)
             hass=SimpleNamespace(data={'sockets':{connection:peer}})
             await scope['websocket_gateway'](hass,connection,dict(id=7,operation='source',body={}))
             connection.send_error.assert_called_once_with(7,code,str(error))
+            if isinstance(error,HouseholdReadError):
+                continue
+            # While HA stops, the same error means that the session ended.
+            peer.service.closed=True
+            connection.send_error.reset_mock()
+            await scope['websocket_gateway'](hass,connection,dict(id=7,operation='battery_step',body={}))
+            connection.send_error.assert_called_once_with(7,'shs_gateway_stale',str(error))
         for error in (ConfigurationChanged('remapped'),asyncio.CancelledError()):
             peer.request=AsyncMock(side_effect=error)
             with self.assertRaises(type(error)):

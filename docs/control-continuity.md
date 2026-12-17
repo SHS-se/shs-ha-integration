@@ -246,6 +246,7 @@ follow the rule:
 | Situation | Behaviour |
 |---|---|
 | The app stops, restarts, crashes or loses its connection; HA stops or restarts; the integration reloads | Nothing is written. HA fences the writer, so no stale command can be sent, and leaves the settings alone. The runtime resumes from them when it returns. |
+| The connection ends while a battery command is being prepared or sent | The outcome is unknown, not a fault, and it never requests a replan: a reported fault makes the planner leave the battery idle. The next session reads the actual settings and sends only what is missing. A command that then fails is a fault. |
 | No current plan or slot, a plan without battery instructions, an expired plan reference | Hold, status `idle` with the reason. |
 | A required reading becomes unavailable | Hold. Show `pending` for five minutes, then `fault` with the reason. |
 | A refresh fails for another reason | Hold and show the failure with its reason. |
@@ -285,6 +286,7 @@ record so that it is not reimplemented differently again.
 | 18 October 2026 | Another automation (Node-RED) kept switching the water boiler on outside its allowance. SHS latched the boiler as `overridden` 3 seconds after its first planned stop and stopped commanding it for the rest of the day. The user required SHS to own Controlling devices and switch external changes back; the latch was removed. Releases are unchanged. |
 | 11 November 2026 | The user changed the rule for every device. Switching to Verification stops control immediately, cancels any command SHS can still cancel, and leaves external settings as they are. |
 | 11 December 2026 | Changing an aircon's mode by hand was switched back 1.5 seconds later during vacation mode, while Node-RED's own override timer counted down without effect. The user required every change made outside SHS, by anyone, to start a timed device override instead of being switched back. It holds the device as set, its time can be changed or ended per device, and it replaces the room's Return to plan. Releases are unchanged. |
+| 18 December 2026 | Home Assistant restarted while SHS was sending a battery discharge limit. The app reported `battery_command_failed`, the forced replan treated the battery as faulted and left it idle for the whole plan, and SHS put it in Standby until a second replan 50 seconds later. The user confirmed this was a bug: a connection that ends under a battery command is no longer evidence about the battery. |
 
 What to take from it:
 

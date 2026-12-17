@@ -2635,7 +2635,7 @@ async def websocket_gateway(hass, connection, msg):
             raise
         connection.send_error(msg['id'], 'shs_source_unavailable', str(error))
     except (ValueError, KeyError, TypeError, RuntimeError) as error:
-        stale = peer is None or peer.closed or peer.service.connection is not peer
+        stale = peer is None or peer.closed or peer.service.closed or peer.service.connection is not peer
         connection.send_error(msg['id'],'shs_gateway_stale' if stale else
             'shs_gateway_configuration_pending' if isinstance(error, ConfigurationPending) else
             'shs_gateway_admission' if isinstance(error, AdmissionPending) else 'shs_gateway_rejected',str(error))

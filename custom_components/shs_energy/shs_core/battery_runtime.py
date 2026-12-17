@@ -380,7 +380,7 @@ class BatteryRuntime:
         elif any(a.stage=='ambiguous' for a in group.attempts):
             reason=next((f['reason'] for f in reversed(self._fault_history) if 'send failed' in f['reason'] or 'Modbus' in f['reason']), 'The battery has not confirmed its settings; waiting for fresh readings')
             value.update(state='fault',reason=reason)
-        elif isinstance(group.transition_work,rt.TransitionFailure):
+        elif isinstance(group.transition_work,rt.TransitionFailure) and group.transition_work.reason != rt.TRANSITION_INTERRUPTED:
             value.update(state='fault',reason=group.transition_work.reason)
         elif group.mode=='controlling' and session.status=='active' and self._last_error is None:
             if group.status=='adopted':
@@ -638,10 +638,11 @@ class BatteryRuntime:
         if reason not in ('meter_recorded','duplicate_meter_sample','stale_meter_sample'):
             self._runtime_reason=reason
             self._record_fault('runtime',reason)
-            if (self.host and self.host.state.execution.account.contract is not None
-                    and (reason == 'transition_timeout' or
-                         isinstance(self.host.state.groups[0].transition_work, rt.TransitionFailure))):
-                self._queue_execution({'status': 'faulted', 'cause': 'battery_transition_failed'})
+            if self.host and self.host.state.execution.account.contract is not None:
+                work = self.host.state.groups[0].transition_work
+                if (reason == 'transition_timeout' or isinstance(work, rt.TransitionFailure)
+                        and work.reason != rt.TRANSITION_INTERRUPTED):
+                    self._queue_equipment_fault('battery_transition_failed')
 
     def _record_fault(self,source,reason):
         """Record a fault; True when it differs from the previous one."""
@@ -1354,8 +1355,24 @@ class BatteryRuntime:
 
     async def _transition(self,effect):
         if self.physical is not None and self.host.state.groups[0].mode != 'control_verification':
-            return await self.physical.propose(effect)
+            try:
+                return await self.physical.propose(effect)
+            except Exception:
+                if self.physical.connected:
+                    raise
+                return rt.TransitionFailed(effect.group_id, effect.token, 'retryable', rt.TRANSITION_INTERRUPTED)
         return self.adapter.propose(effect)
+
+    def _queue_equipment_fault(self, cause):
+        """Report work the battery could not do, unless the connection ended under it.
+
+        A lost Home Assistant session leaves the outcome unknown; it is not
+        evidence about the battery. The attempt stays ambiguous, the next session
+        reads the actual settings, and a command that then fails is reported. A
+        fault reported here would make the planner leave the battery idle.
+        """
+        if self.physical is None or self.physical.connected:
+            self._queue_execution({'status': 'faulted', 'cause': cause})
 
     def _queue_execution(self, condition):
         # Never wait for the household exchange lock while holding a battery
@@ -1481,7 +1498,7 @@ class BatteryRuntime:
                 except DispatchRejected:
                     raise
                 except Exception:
-                    self._queue_execution({'status': 'faulted', 'cause': 'battery_command_failed'})
+                    self._queue_equipment_fault('battery_command_failed')
                     raise
             entity,value=effect.key,effect.value
             if entity==self._options['battery_mode_entity']:

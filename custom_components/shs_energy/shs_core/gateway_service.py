@@ -552,6 +552,11 @@ class AppConnection(GatewayConnection):
                     or type(body) is not dict or op not in FIELDS or set(body) != FIELDS[op]):
                 raise ValueError('Unsupported app gateway operation')
             result = await self._operation(op, body)
+            if op == 'battery_step' and result['status'] not in ('service_returned', 'not_sent'):
+                # HA stops its integrations together, so a write can fail because
+                # HA is stopping. Answer that the session ended, not that the
+                # battery failed; the journal keeps the uncertain outcome.
+                service.require_socket()
             return {'id':value['id'], 'result':result}
         finally:
             service.current.reset(token)

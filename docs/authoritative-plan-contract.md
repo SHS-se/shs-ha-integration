@@ -158,6 +158,8 @@ invent a future arrival time. A fault persists until observed recovery and is
 not assigned an invented repair time. For a mapped device's refused command with
 no unavailable source, a change of HA's native settings is that observation (see
 [controller plan execution](controller-plan-execution.md#implemented-forced-replan-transport)).
+A Home Assistant session that ends while a battery command is being prepared or
+sent is not a fault (see [control continuity](control-continuity.md)).
 Neither fault evidence nor inability to
 send a command proves a held actuator stopped consuming power. Actual state,
 SOC, targets, deadlines and measured delivery continue through the existing
