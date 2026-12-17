@@ -9,15 +9,20 @@ class ProjectionTests(unittest.TestCase):
         cached = PlanView(build)
         plan = {'plan_id':'same-id','plans':{'priority':{'slots':[{'load_w':100}]}}}
         first = cached.get(plan,'ready')
+        revision = cached.revision
+        self.assertTrue(revision)
         self.assertIs(cached.get(plan,'ready'),first)
+        self.assertEqual(cached.revision, revision)
         build.assert_called_once()
         for state in ('expired','invalid','unavailable'):
             self.assertIsNone(cached.get(plan,state))
         self.assertEqual(cached.get(plan,'advisory_only'),first)
         replacement = {'plan_id':'same-id','plans':{'priority':{'slots':[{'load_w':200}]}}}
         self.assertEqual(cached.get(replacement,'ready')['household'][0]['load_w'],200)
+        self.assertNotEqual(cached.revision, revision)
         self.assertEqual(first['household'][0]['load_w'],100)
         self.assertIsNone(cached.get(None,'ready'))
+        self.assertIsNone(cached.revision)
 
     def test_failed_build_does_not_publish_a_cache_key(self):
         build = Mock(side_effect=[RuntimeError('synthetic'), {'ready':True}])

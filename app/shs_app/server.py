@@ -72,6 +72,7 @@ class Dashboard:
             entry = {'id':engine.identity['entry_id'], 'title':'Smart Home Solutions', 'state':'loaded',
                 'accuracy':values['forecast_accuracy'], 'accuracy_error':values['forecast_accuracy_error'], 'input_accuracy':values['input_accuracy'],
                 'operation':operation, 'schedule':self.schedule.get(values['optimisation_plan'],operation['state']),
+                'schedule_revision':self.schedule.revision,
                 'controllers':value['controllers'] if engine.started else {}, 'attention':attention_links(values['attention_items'],engine.identity['entry_id'],engine.household.client.base_url),
                 'measurements':{}}
             if not engine.started and self.snapshot:
@@ -257,7 +258,17 @@ def create_app(observer, static, *, trusted_peer="172.30.32.2"):
     app = web.Application(middlewares=[ingress])
     async def state(request):
         with observer.profiler.measure('state_encode'):
-            response = web.json_response(observer.payload(), headers={'Cache-Control':'no-store'})
+            payload = observer.payload()
+            known = request.headers.get('X-SHS-Known-Schedule')
+            entries = (payload.get('snapshot') or {}).get('entries', [])
+            if known and len(entries) == 1 and entries[0].get('schedule_revision') == known:
+                # Only the immutable schedule can be reused. Never edit the
+                # shared snapshot or suppress fresh measurements and warnings.
+                entry = dict(entries[0])
+                del entry['schedule']
+                entry['schedule_unchanged'] = True
+                payload = {**payload, 'snapshot': {**payload['snapshot'], 'entries': [entry]}}
+            response = web.json_response(payload, headers={'Cache-Control':'no-store'})
         return response
     async def index(request):
         return web.FileResponse(static / "index.html", headers={"Cache-Control": "no-cache"})

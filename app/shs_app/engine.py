@@ -692,8 +692,8 @@ class AppEngine:
         await self.tend_room_thermometers()
         try:
             h = self.household
-            self.cached = dict(devices=await h.async_cached_device_configuration(),home=await h.async_cached_home_configuration(),
-                planning=await h.async_cached_planning_configuration(),exchange=await h.async_cached_exchange_status())
+            self.cached = dict(devices=await h.async_cached_device_configuration(),
+                               planning=await h.async_cached_planning_configuration())
             if h.optimisation_plan is not self.display_plan.source:
                 with self.profiler.measure('display_plan_build'):
                     self.display_plan.get(h.optimisation_plan)

@@ -1,5 +1,6 @@
 """HA's display plan omits per-slot planner diagnostic trees, not plan facts."""
 from copy import deepcopy
+from uuid import uuid4
 
 
 def display_plan(plan):
@@ -25,9 +26,12 @@ class PlanView:
         self.source = None
         self.facts = ()
         self.value = None
+        self.revision = None
 
     def get(self, plan, *facts):
         if plan is not self.source or facts != self.facts:
             value = self.build(plan, *facts)
+            # A replacement may have the same plan ID, even after restart.
+            self.revision = uuid4().hex if value is not None else None
             self.source, self.facts, self.value = plan, facts, value
         return self.value

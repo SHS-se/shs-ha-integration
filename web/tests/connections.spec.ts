@@ -36,3 +36,32 @@ test('browser failures remain quiet for an hour and clear after recovery',async(
   await page.clock.runFor(1200);await expect(page.getByRole('alert')).toContainText('App request failed (503)');
   offline=false;await page.clock.runFor(61000);await expect(page.getByRole('alert')).toHaveCount(0);
 });
+
+test('a repeat refresh keeps the schedule until the server withdraws it',async({page})=>{
+  await page.clock.install();
+  let withdraw=false;
+  await page.route('**/api/state',async route=>{
+    const data=await(await route.fetch()).json();
+    const entry=data.snapshot.entries[0];
+    entry.schedule_revision='synthetic';
+    if(withdraw){
+      entry.schedule_revision=null;
+      entry.schedule=null;
+    }else if(route.request().headers()['x-shs-known-schedule']==='synthetic'){
+      delete entry.schedule;
+      entry.schedule_unchanged=true;
+      data.cloud_connection={state:'connecting',persistent:false,retry_at:null};
+    }
+    await route.fulfill({json:data});
+  });
+  await page.goto('./');
+  const schedule=page.getByText('Your energy schedule',{exact:true});
+  await expect(schedule).toBeVisible();
+  await page.clock.runFor(15100);
+  await expect(page.getByLabel('Cloud connection')).toHaveText('Connecting…');
+  await expect(schedule).toBeVisible();
+  withdraw=true;
+  await page.clock.runFor(15100);
+  await expect(page.getByText('No displayable schedule',{exact:true})).toBeVisible();
+  await expect(schedule).toHaveCount(0);
+});

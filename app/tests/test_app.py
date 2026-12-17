@@ -110,6 +110,33 @@ class IngressTests(AioHTTPTestCase):
 
 
 class DashboardTests(unittest.IsolatedAsyncioTestCase):
+    async def test_state_reuses_only_the_requested_schedule(self):
+        from aiohttp.test_utils import TestClient, TestServer
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root/'bundle.json').write_text('{"integration_version":"paired"}')
+            (root/'app.json').write_text('{"version":"app"}')
+            dashboard = Dashboard(root, root)
+            entry = dict(id='home', schedule_revision='first', schedule={'plan_id':'one'}, measurements={})
+            dashboard.snapshot = {'entries':[entry]}
+            async with TestClient(TestServer(create_app(dashboard, root, trusted_peer='127.0.0.1'))) as client:
+                async def read(headers):
+                    async with client.get('/api/state', headers=headers) as response:
+                        return (await response.json())['snapshot']['entries'][0]
+                known = {'X-SHS-Known-Schedule':'first'}
+                self.assertEqual(await read({}), entry)
+                entry['measurements'] = {'house':123}
+                delta = await read(known)
+                self.assertTrue(delta['schedule_unchanged'])
+                self.assertNotIn('schedule', delta)
+                self.assertEqual(delta['measurements'], entry['measurements'])
+                self.assertEqual((await read({}))['schedule'], {'plan_id':'one'})
+                entry.update(schedule_revision='second', schedule={'plan_id':'one', 'changed':True})
+                self.assertEqual(await read(known), entry)
+                entry.update(schedule_revision=None, schedule=None)
+                self.assertIsNone((await read(known))['schedule'])
+
+
     async def test_app_log_download_works_while_runtime_is_disconnected(self):
         from aiohttp.test_utils import TestClient, TestServer
         with tempfile.TemporaryDirectory() as directory:
