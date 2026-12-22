@@ -12,6 +12,11 @@ at 0" and the next reading counts in full:
 
 A period that Recorder skipped is also not the period's own energy: the next
 row's change is the difference of two sums and covers the skipped time too.
+When that change is exactly the difference of the readings on either side of
+the gap, the counter itself carried the energy across: how much was used over
+the gap is measured, only when is not. Such a row stays unknown as a period's
+energy and is also reported as bridged, for a reader that needs the total and
+can say that its timing is an estimate (billing; see ``docs/billing-gaps.md``).
 
 Recorder stores each period's last reading (``state``) beside the sum. A change
 that is not the difference of two consecutive readings is one Recorder
@@ -70,6 +75,10 @@ class CounterIntervals(dict[str, list[tuple[datetime, float]]]):
     def __init__(self):
         super().__init__()
         self.invalidated: dict[str, set[datetime]] = {}
+        # Energy a counter carried across periods Recorder skipped, as
+        # ``(first skipped start, end of the row that closed the gap, kWh)``.
+        # None of it is in the measured intervals.
+        self.bridged: dict[str, list[tuple[datetime, datetime, float]]] = {}
 
 
 @dataclass
@@ -85,6 +94,9 @@ class CounterRow:
     # "unknown": the change is not this period's energy.
     verdict: str = "trusted"
     invalidated: bool = False
+    # Where the skipped time this row's change also covers began, when the
+    # readings on either side of it account for the whole change.
+    bridged_from: datetime | None = None
 
 
 def _consistent(change: float, before: float, after: float) -> bool:
@@ -123,6 +135,9 @@ def judge_counter_rows(
             # Recorder skipped a period, so this change covers that time too.
             row.verdict = "unknown"
             row.invalidated = True
+            if previous.end < row.start and row.state is not None and previous.state is not None \
+                    and _consistent(row.change, previous.state, row.state):
+                row.bridged_from = previous.end
             continue
         if row.state is None or previous.state is None:
             continue

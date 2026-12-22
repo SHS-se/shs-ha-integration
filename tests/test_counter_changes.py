@@ -126,6 +126,19 @@ class CounterJudgementTests(unittest.TestCase):
         self.assertEqual(energy([(0, 100.0), (3, 100.2), (13, 101.0), (18, 101.1)], 4, skipped={1}),
                          {0: .2, 2: None, 3: .1})
 
+    def test_a_counter_that_carried_on_across_a_skipped_period_reports_what_it_carried(self):
+        """Unknown as that period's energy, but the total across the gap is measured."""
+        rows = judge_counter_rows(recorder_rows([(0, 100.0), (3, 100.2), (13, 101.0), (18, 101.1)], 4, skipped={1}))
+        self.assertEqual([(row.verdict, row.bridged_from) for row in rows],
+                         [("trusted", None), ("unknown", at(5)), ("trusted", None)])
+        self.assertAlmostEqual(rows[1].change, .8)
+
+    def test_a_counter_that_restarted_inside_a_skipped_period_carried_nothing_across(self):
+        """Recorder books the new reading in full; what was used over the gap is not known."""
+        rows = judge_counter_rows(recorder_rows([(0, 500.0), (3, 500.2), (12, 0.1), (18, 0.4)], 4, skipped={1}))
+        self.assertEqual([(row.verdict, row.bridged_from) for row in rows],
+                         [("trusted", None), ("unknown", None), ("trusted", None)])
+
     def test_a_small_dip_is_left_to_the_rounding_rule(self):
         """A meter back from a power cut a hair lower: consistent, so not a reset."""
         rows = judge_counter_rows(recorder_rows([(0, 7862.724003), (3, 7862.724), (8, 7862.9)], 2))
@@ -232,6 +245,26 @@ class HouseholdReadTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(changes["sensor.charger"], [(at(5), .8), (at(10), .7)])
         self.assertEqual(changes.invalidated, {"sensor.charger": {at(0)}})
         self.assertEqual(rig.household._open_catch_up, at(0))
+
+    async def test_grid_hours_keep_measured_energy_apart_from_what_a_gap_carried(self):
+        """Synthetic hourly meter rows with two hours Recorder has no row for."""
+        hour, first = timedelta(hours=1), datetime(2026, 11, 2, 8, tzinfo=timezone.utc)
+        def row(index, state, change):
+            begin = first + index * hour
+            return {"start": begin.timestamp(), "end": (begin + hour).timestamp(), "state": state, "change": change}
+        rig = Rig(now=first + 6 * hour)
+        rig.history.statistics.return_value = {
+            "sensor.grid": [row(-1, 10.0, .5), row(0, 10.4, .4), row(3, 11.6, 1.2), row(4, 11.9, .3)],
+            "sensor.export": [row(-1, 5.0, 0.), row(0, 5.0, 0.), row(3, 5.0, 0.), row(4, 5.0, 0.)]}
+        readings = await rig.household._hourly_grid_readings(
+            {"grid_import": ["sensor.grid"], "grid_export": ["sensor.export"]}, first, first + 5 * hour)
+        self.assertEqual([(value.start, round(value.import_kwh, 6)) for value in readings],
+                         [(first, .4), (first + 4 * hour, .3)])
+        self.assertEqual([(span.start, span.end, round(span.import_kwh, 6), span.export_kwh) for span in readings.bridged],
+                         [(first + hour, first + 4 * hour, 1.2, 0.), (first + hour, first + 4 * hour, 0., 0.)])
+        changes = await rig.household._statistics_changes(["sensor.grid"], first, first + 5 * hour, "hour")
+        self.assertEqual(changes["sensor.grid"], [(first, .4), (first + 4 * hour, .3)])
+        self.assertEqual(changes.invalidated["sensor.grid"], {first + 3 * hour})
 
     async def test_a_bad_reading_costs_one_quarter_of_one_device(self):
         steady = [(-5, 10.0)] + [(minute, 10.0 + minute * .01) for minute in range(0, 31, 5)]

@@ -217,7 +217,8 @@ from .supplier import (
     supplier_price_forecast,
     validate_supplier_prices,
 )
-from .electricity_cost import grid_cost_history, electricity_cost_history
+from .electricity_cost import (
+    BridgedGridEnergy, HourlyGridReadings, bridged_supplier_costs, grid_cost_history, electricity_cost_history)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -326,6 +327,7 @@ class Household:
         self.latest_calculation: dict[str, Any] | None = None
         self.electricity_cost_history: list[dict[str, Any]] = []
         self._billing_grid_history: list[dict[str, Any]] = []
+        self._billing_supplier_estimates: dict[str, dict[str, Any]] = {}
         self.optimisation_plan: dict[str, Any] | None = None
         self._run_summaries: dict[str, tuple] = {}
         self._plan_contract = PlanContractCache(lambda: self.optimisation_plan)
@@ -2592,14 +2594,23 @@ class Household:
         for entity_id in export_entities:
             for timestamp, change in stats.get(entity_id, []):
                 export_by_hour[timestamp] = export_by_hour.get(timestamp, 0.0) + change
-        return [
+        # Energy a meter carried across hours Recorder has no row for. It is
+        # kept apart from the measured hours: only local billing may use it.
+        carried = getattr(stats, "bridged", {})
+        bridged = [
+            BridgedGridEnergy(first, last, **{field: energy})
+            for field, entities in (("import_kwh", import_entities), ("export_kwh", export_entities))
+            for entity_id in entities
+            for first, last, energy in carried.get(entity_id, ())
+        ]
+        return HourlyGridReadings((
             HourlyGridReading(
                 start=timestamp,
                 import_kwh=change,
                 export_kwh=export_by_hour.get(timestamp, 0.0),
             )
             for timestamp, change in sorted(import_by_hour.items())
-        ]
+        ), bridged)
 
     @staticmethod
     def _supplier_sweep_start(
@@ -2670,6 +2681,11 @@ class Household:
             validate_supplier_prices(payload)
             hourly_prices.update(hourly_supplier_price_means(payload))
             cursor = chunk_end + timedelta(days=1)
+
+        self._billing_supplier_estimates = bridged_supplier_costs(
+            getattr(readings, "bridged", ()), hourly_prices,
+            [reading.start for reading in readings if reading.start in hourly_prices],
+            self.ports.home().timezone)
 
         per_day: dict[str, dict[str, float]] = {}
         for reading in readings:
@@ -2819,7 +2835,8 @@ class Household:
         # Presentation uses the same tariff engine and recorder read as upload.
         # A billing problem must never interrupt planning or device execution.
         try:
-            self._billing_grid_history = grid_cost_history(catalog, readings)
+            self._billing_grid_history = grid_cost_history(
+                catalog, readings, getattr(readings, "bridged", ()))
         except TariffError as err:
             self._billing_grid_history = []
             _LOGGER.warning("Billing grid history could not be calculated: %s", err)
@@ -2847,6 +2864,7 @@ class Household:
         if not self.electricity_cost_history:
             self.electricity_cost_history = stored.get("electricity_cost_history", [])
         self._billing_grid_history = []
+        self._billing_supplier_estimates = {}
         entities_by_category = self._configured_entities()
         daily_entities_by_category = {
             category: entities_by_category[category] for category in CATEGORIES
@@ -2902,7 +2920,8 @@ class Household:
         self.supplier_cost_days = len(supplier_costs)
         if self._billing_grid_history and supplier_costs_completed:
             self.electricity_cost_history = electricity_cost_history(
-                self._billing_grid_history, supplier_costs, self.ports.home().timezone
+                self._billing_grid_history, supplier_costs, self.ports.home().timezone,
+                self._billing_supplier_estimates,
             )
             stored["electricity_cost_history"] = self.electricity_cost_history
             # Local billing remains durable when the cloud upload fails.

@@ -414,7 +414,7 @@ class ShsVariableElectricityCostSensor(ShsBaseSensor):
     @property
     def extra_state_attributes(self):
         history = self.coordinator.electricity_cost_history
-        return {**(history[-1] if history else {}), 'history': history,
+        return {'estimated_days': [], **(history[-1] if history else {}), 'history': history,
                 'includes': 'Supplier energy, variable grid charges, energy tax, VAT and export credits',
                 'excludes': 'Fixed grid and supplier subscription fees'}
 

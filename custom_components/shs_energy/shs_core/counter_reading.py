@@ -63,6 +63,9 @@ class CounterReader:
                 if row.verdict == "unknown":
                     if row.invalidated:
                         invalidated.add(row.start)
+                    carried = usable_change(row.change) if row.bridged_from and row.end else None
+                    if carried is not None and row.bridged_from >= start_utc:
+                        result.bridged.setdefault(entity_id, []).append((row.bridged_from, row.end, carried))
                     continue
                 energy = (settled.get((entity_id, row.start)) if row.verdict == "suspect"
                           else usable_change(row.change))
