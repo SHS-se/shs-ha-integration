@@ -95,7 +95,8 @@ class NotificationTests(IsolatedAsyncioTestCase):
 
     async def test_each_notification_has_its_own_phones(self):
         kinds = [key for key in OPTION_FIELDS if key.startswith('notify_')]
-        self.assertEqual(kinds, ['notify_phones_heat_pump_protection', 'notify_phones_car_plug'])
+        self.assertEqual(kinds, ['notify_phones_heat_pump_protection', 'notify_phones_car_plug',
+                                 'notify_phones_planning_failed'])
         read = lambda entity:{'state':'unknown', 'attributes':{}} if entity in (*PHONES, 'light.lamp') else None
         for key in kinds:
             field = OPTION_FIELDS[key]

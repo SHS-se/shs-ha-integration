@@ -42,6 +42,7 @@ class GatewayService:
         self.vacation = None
         self.notifications = None
         self.car_plug_reminder = None
+        self.planning_alert = None
         self.reconciliation = None
         self.pending = {}
         self.projection = None
@@ -459,6 +460,8 @@ class GatewayService:
                 self.notifications.close()
             if self.car_plug_reminder is not None:
                 self.car_plug_reminder.close()
+            if self.planning_alert is not None:
+                self.planning_alert.close()
             self.source.closed = True
             self.stream.listeners.discard(self.receipts_changed)
             self.revoke()

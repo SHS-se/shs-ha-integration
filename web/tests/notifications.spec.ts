@@ -30,17 +30,18 @@ test('chooses the phones for each notification separately', async ({page}) => {
   await expect(editor.getByRole('button', {name: 'Notifications', exact: true})).toBeInViewport({ratio: 1});
   await open();
   const box = (notice: string, phone: string) => editor.getByRole('group', {name: notice}).getByRole('checkbox', {name: phone, exact: true});
-  await expect(editor.getByRole('checkbox')).toHaveCount(4);
+  await expect(editor.getByRole('checkbox')).toHaveCount(6);
   await expect(editor.getByRole('group', {name: 'Plug in the car'})).toContainText('at home and not plugged in');
   await expect(editor.getByRole('group', {name: 'Plug in the car'})).not.toContainText('SHS cannot send this');
   await box('Heat pump protection', 'My phone').check();
   await box('Heat pump protection', 'Other phone').check();
   await box('Plug in the car', 'My phone').check();
-  await expect(box('Plug in the car', 'My phone')).toBeFocused();
+  await box('Planning has stopped', 'My phone').check();
+  await expect(box('Planning has stopped', 'My phone')).toBeFocused();
   await expect(box('Plug in the car', 'Other phone')).not.toBeChecked();
   if (process.env.SHOT) await page.screenshot({path: process.env.SHOT + test.info().project.name + '.png', fullPage: true});
   await editor.getByRole('button', {name: 'Save changes', exact: true}).click();
-  await expect.poll(() => saves).toEqual([{notify_phones_heat_pump_protection: [other, mine], notify_phones_car_plug: [mine]}]);
+  await expect.poll(() => saves).toEqual([{notify_phones_heat_pump_protection: [other, mine], notify_phones_car_plug: [mine], notify_phones_planning_failed: [mine]}]);
 
   await page.reload();
   await open();

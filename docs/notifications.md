@@ -7,7 +7,7 @@ This specifies and implements what that needs, so later notices can use it.
 
 | Question | Answer |
 |---|---|
-| Triggers | Two, described below. Any other trigger needs the user's explicit requirement. |
+| Triggers | Three, described below. Any other trigger needs the user's explicit requirement. |
 | Channels | A push to each phone chosen for that kind of notification. Heat pump protection is also always shown in Home Assistant. |
 | Configuration | The app's **Notifications** settings tab: for each kind a short explanation and one checkbox for each phone that has the Home Assistant app. No phone is chosen until the user does. |
 | Duplicates | Each event has an identity and is sent once to each phone. |
@@ -45,3 +45,20 @@ The app sends Home Assistant the accepted plan's next charging period, and
 | Needs | The car's connection and location. A missing reading sends nothing. |
 | Not sent | When SHS is not controlling the car, when the car is excluded, and while vacation mode is on, because nobody is home to plug it in. |
 | Repeated | Not within 12 hours, unless the car has been plugged in or away in between. |
+
+## Planning has stopped
+
+User requirement, 28 December 2026: "if the server fails to create a plan I want to
+know about it immediately". That day production planning failed every 15 minutes, and
+only opening the app showed it, because devices keep following the accepted plan.
+
+The app sends Home Assistant the accepted plan's times and the server's planning
+failure, if there is one. `shs_core/planning_alert.py` checks them every 10 seconds.
+
+| Question | Answer |
+|---|---|
+| When | As soon as the server reports that it could not create a plan, at any hour and also in vacation mode. |
+| The server says nothing | When the accepted plan is 26 hours old. A plan is made every day, so this covers a server that is down or keeps retrying, and an app that has stopped. |
+| Repeated | Once for each accepted plan. Later failed attempts are the same event; after a new plan is accepted, the next failure is a new one. |
+| Not sent | While planning is turned off. |
+| Limit | Home Assistant sends it, so nothing is sent while Home Assistant itself is down or offline. |

@@ -1197,6 +1197,27 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
             await engine.project()
         self.assertIsNone(self.service.projection['car_charge'], 'The projection itself is never lost')
 
+    async def test_a_planning_failure_reaches_home_assistant(self):
+        engine = self.engine()
+        await engine.load()
+        await engine.activate()
+        h = engine.household
+        await engine.project()
+        self.assertIsNone(self.service.projection['planning']['failure'])
+        h._pipeline_error('planning', 'no_candidate')
+        await engine.project()
+        self.assertEqual(self.service.projection['planning']['failure'], 'no_candidate')
+        h._pipeline_error('planning', None)
+        await engine.project()
+        self.assertIsNone(self.service.projection['planning']['failure'])
+        options = h.resolved_options()
+        with patch.object(h, 'resolved_options', return_value={**options, 'planning_mode':'off'}):
+            await engine.project()
+        self.assertIsNone(self.service.projection['planning'], 'Planning that is turned off has not failed')
+        with patch('shs_app.engine.planning_status', side_effect=KeyError('key')), self.assertLogs('shs_app.engine', 'ERROR'):
+            await engine.project()
+        self.assertIsNone(self.service.projection['planning'], 'The projection itself is never lost')
+
     async def test_pool_projects_separate_heater_and_pump_meter_readings(self):
         from unittest.mock import AsyncMock
         from shs_app.entities import project_entities

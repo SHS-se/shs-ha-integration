@@ -27,6 +27,7 @@ from shs_core.household_ports import HouseholdPorts
 from shs_core.receipt_inbox import ReceiptInbox
 from shs_core.resource_profiling import process_resources
 from shs_core.car_plug_reminder import next_charge
+from shs_core.planning_alert import planning_status
 from shs_core.runtime_projection import runtime_projection
 from .retention import RecentVerification
 from shs_core.verification_storage import VerificationStorage
@@ -686,6 +687,16 @@ class AppEngine:
             LOGGER.exception('The next planned car charge could not be read; only the plug-in reminder is affected')
             return None
 
+    def planning_status(self, options):
+        """Whether the server could make a plan, for the planning alert. None while planning is turned off."""
+        try:
+            if options.get('planning_mode', 'live') != 'live':
+                return None
+            return planning_status(self.household.optimisation_plan, self.household.attention_items)
+        except Exception:
+            LOGGER.exception('The planning status could not be read; only the planning alert is affected')
+            return None
+
     @profiled('projection')
     async def project(self):
         await self.follow_entity_renames()
@@ -717,6 +728,7 @@ class AppEngine:
                                 self.pool_power_entities.add(source)
                     options = h.resolved_options()
                     car_charge = self.next_car_charge(options)
+                    planning = self.planning_status(options)
                     names = self.mirror.context.get('area_names', {})
                     for device in value['execution_devices']:
                         owner = device['permission']['controller_id']
@@ -757,7 +769,7 @@ class AppEngine:
             self.operation_error('projection_build', None)
         if self.started:
             try:
-                await self.gateway.project(dict(schema=2,entities=native,car_charge=car_charge,execution_devices=value['execution_devices'],
+                await self.gateway.project(dict(schema=2,entities=native,car_charge=car_charge,planning=planning,execution_devices=value['execution_devices'],
                     configuration=value['configuration'],repairs=value['repairs'],app_url=self.app_url))
             except AdmissionPending:
                 # Metadata is still being captured. Publish the next projection

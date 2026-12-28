@@ -446,6 +446,8 @@ def _configuration_sections(*, battery_control_required=False, house_control_req
                        help_text="Sent when SHS stops starting a heat pump because it was started too often in a short time, which can wear it out. It says which heat pump, and when SHS will try again. It always appears in Home Assistant too."),
                 _field("notify_phones_car_plug", "Plug in the car", "entities", domains=("notify",),
                        help_text="Sent about an hour before SHS plans to charge the car, if the car is at home and not plugged in. If that would be during the night, it is sent at 22:30 the evening before. Never sent between 23:00 and 07:00, or in vacation mode."),
+                _field("notify_phones_planning_failed", "Planning has stopped", "entities", domains=("notify",),
+                       help_text="Sent as soon as the server fails to create a plan, at any hour, or when no new plan has arrived for 26 hours. It says why, and how long the current plan lasts. Sent once, and not again until SHS has had a new plan."),
             ],
         },
         {

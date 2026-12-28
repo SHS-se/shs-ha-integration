@@ -64,6 +64,7 @@ from .shs_core.run_priority import valid_run
 from .shs_core.heat_pump_protection import explain, ramping, withheld_until
 from .shs_core.notifications import Notifications, phones
 from .shs_core.car_plug_reminder import KIND as CAR_PLUG, CarPlugReminder
+from .shs_core.planning_alert import KIND as PLANNING_FAILED, PlanningAlert
 from .shs_core.vacation import vacation_active
 from math import isfinite
 
@@ -2526,6 +2527,9 @@ async def open_gateway(hass, entry):
         charge=lambda:(service.projection or {}).get('car_charge'), zone=lambda:ZoneInfo(hass.config.time_zone),
         on_vacation=lambda now:vacation_active(service.vacation.value, now),
         wanted=lambda:bool(phones(source.options(), CAR_PLUG)), post=service.notifications.post)
+    service.planning_alert = PlanningAlert(status=lambda:(service.projection or {}).get('planning'),
+        zone=lambda:ZoneInfo(hass.config.time_zone),
+        wanted=lambda:bool(phones(source.options(), PLANNING_FAILED)), post=service.notifications.post)
     source.service = service
     source.configuration = ExecutionConfiguration(GatewayRecord(stream,'execution_configuration'),
         source.invalidate, source.capture_configuration)
@@ -2572,11 +2576,13 @@ async def open_gateway(hass, entry):
         entry.async_create_background_task(hass, source.learn_device_draws(), name='shs_device_draw')
         entry.async_create_background_task(hass, service.notifications.run(), name='shs_notifications')
         entry.async_create_background_task(hass, service.car_plug_reminder.run(), name='shs_car_plug_reminder')
+        entry.async_create_background_task(hass, service.planning_alert.run(), name='shs_planning_alert')
     except BaseException:
         service.heating.close()
         service.vacation.close()
         service.notifications.close()
         service.car_plug_reminder.close()
+        service.planning_alert.close()
         await stream.close()
         await hass.async_add_executor_job(journal.close)
         raise
